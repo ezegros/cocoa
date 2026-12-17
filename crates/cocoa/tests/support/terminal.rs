@@ -51,6 +51,26 @@ impl Terminal {
         file_size_limit: Option<u64>,
         environment: &[(&str, &std::ffi::OsStr)],
     ) -> io::Result<Self> {
+        Self::spawn_binary(
+            Path::new(env!("CARGO_BIN_EXE_cocoa")),
+            home,
+            arguments,
+            width,
+            height,
+            file_size_limit,
+            environment,
+        )
+    }
+
+    pub fn spawn_binary(
+        binary: &Path,
+        home: &Path,
+        arguments: &[&str],
+        width: u16,
+        height: u16,
+        file_size_limit: Option<u64>,
+        environment: &[(&str, &std::ffi::OsStr)],
+    ) -> io::Result<Self> {
         assert!(
             width > 0 && height > 0,
             "a terminal must have visible cells"
@@ -85,7 +105,7 @@ impl Terminal {
             command.arg("--file-size-limit").arg(limit.to_string());
         }
         let child = command
-            .arg(env!("CARGO_BIN_EXE_cocoa"))
+            .arg(binary)
             .args(arguments)
             .env_clear()
             .env("HOME", home)

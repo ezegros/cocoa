@@ -314,7 +314,7 @@ fn prepare(settings: &ResolvedAlias, session_id: &str) -> Result<Provider, Confi
     };
     let mut provider = match credentials {
         Some(credentials) => Provider::chatgpt(options, credentials),
-        None => Provider::new(options),
+        None => Provider::with_transport(options, crate::inference_transport()),
     }
     .map_err(ConfigError::AliasOptions)?;
     provider

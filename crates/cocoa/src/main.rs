@@ -1,21 +1,22 @@
 //! Persistent terminal agent with matching local CLI and slash commands.
 
-mod agent_factory;
-mod clipboard;
-mod dialog;
+pub(crate) mod agent_factory;
+pub(crate) mod clipboard;
+pub(crate) mod dialog;
 mod exec;
 mod mcp_command;
-mod session;
+pub(crate) mod session;
 mod session_command;
-mod session_data;
-mod status;
+pub(crate) mod session_data;
+pub(crate) mod status;
 mod tui;
 
-use cocoa::{auth, catalogue, config};
-use session::run_description;
+pub(crate) use cocoa::catalogue::{self, resolve_limits as resolve_model_limits};
+use cocoa::{auth, config};
+pub(crate) use session::run_description;
 use std::{io::IsTerminal, process::ExitCode};
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     match command() {
         Ok(code) => code,
         Err(error) => {
@@ -23,6 +24,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+pub(crate) fn inference_transport() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
 }
 
 fn command() -> Result<ExitCode, CommandError> {

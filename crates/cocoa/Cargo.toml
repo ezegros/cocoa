@@ -54,6 +54,7 @@ url.workspace = true
 
 [dev-dependencies]
 rquickjs.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 wiremock.workspace = true
 
 [target.'cfg(unix)'.dependencies]

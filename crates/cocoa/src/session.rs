@@ -70,7 +70,7 @@ impl Session {
         .await
         .map_err(|_| CommandError::CodingSetup(cocoa_tools::ConfigurationError::Configuration))?
         .map_err(CommandError::CodingSetup)?;
-        crate::catalogue::resolve_limits(&mut configuration.candidates).await;
+        crate::resolve_model_limits(&mut configuration.candidates).await;
         for (name, choices) in &configuration.candidates {
             if let Some(first) = choices.first() {
                 configuration.aliases.insert(name.clone(), first.clone());

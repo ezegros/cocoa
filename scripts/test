@@ -50,5 +50,5 @@ while [ "$#" -gt 0 ]; do
 done
 
 # Process-level tests launch examples beside the selected test binaries.
-cargo build -p cocoa --example terminal_fixture --example mock_llm "${build_arguments[@]}"
+cargo build -p cocoa --example terminal_fixture --example terminal_openai_fixture --example mock_llm "${build_arguments[@]}"
 exec cargo nextest run "${arguments[@]}"

@@ -13,9 +13,10 @@ use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs,
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -26,6 +27,9 @@ use std::{
     time::{Duration, Instant},
 };
 use terminal::Terminal;
+use tokio_rustls::rustls::{
+    ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer,
+};
 
 #[test]
 fn first_message_and_draft_remain_visible_while_session_initialization_is_blocked() -> io::Result<()>
@@ -2018,6 +2022,86 @@ fn model_commands_pick_catalogue_and_manual_models_without_saving() -> io::Resul
 }
 
 #[test]
+fn session_speed_changes_next_request_and_survives_an_alias_speed_edit() -> io::Result<()> {
+    let root = Homes::new()?;
+    let server = Provider::start(ProviderKind::NativeOpenAi)?;
+    let home = root.0.join("session-speed");
+    let path = home.join(".config/cocoa/config.json");
+    let mut config = json!({
+        "auto_update": false,
+        "providers":{"openai":{"credential_env":"FIXTURE_KEY"}},
+        "default_alias":"medium",
+        "aliases":{"medium":[
+            {"provider":"openai","model":"gpt-6.2-sol","effort":"high","speed":"fast","reasoning_summary":true},
+            {"provider":"openai","model":"gpt-6.2-sol","effort":"high","speed":"fast","priority":1}
+        ]}
+    });
+    write_home(&home, &config, true)?;
+    let before = fs::read(&path)?;
+    let binary = Path::new(env!("CARGO_BIN_EXE_cocoa"))
+        .with_file_name("examples")
+        .join("terminal_openai_fixture");
+    let address = server.address.to_string();
+    let spawn = |args| {
+        Terminal::spawn_binary(
+            &binary,
+            &home,
+            args,
+            100,
+            28,
+            None,
+            &[("COCOA_FIXTURE_OPENAI_ADDRESS", OsStr::new(&address))],
+        )
+    };
+
+    let mut session = spawn(&[])?;
+    session.wait_text("gpt-6.2-sol · fast high")?;
+    session.command("first speed prompt")?;
+    session.wait_text("answer-1")?;
+    session.command("/speed")?;
+    session.wait_text("Session speed")?;
+    session.key(b"\x1b[B\r")?;
+    session.wait_text("gpt-6.2-sol · ultrafast high")?;
+    assert_eq!(
+        server.requests()?.len(),
+        1,
+        "the picker sent an inference request"
+    );
+    session.command("second speed prompt")?;
+    session.wait_text("answer-2")?;
+    close_command_session(&mut session)?;
+    assert_eq!(
+        fs::read(&path)?,
+        before,
+        "the picker rewrote the alias file"
+    );
+
+    config["aliases"]["medium"][0]["speed"] = Value::Null;
+    write_home(&home, &config, true)?;
+    let mut resumed = spawn(&["resume", "--last"])?;
+    resumed.wait_text("answer-2")?;
+    resumed.wait_text("gpt-6.2-sol · ultrafast high")?;
+    resumed.command("resumed speed prompt")?;
+    resumed.wait_text("answer-3")?;
+    close_command_session(&mut resumed)?;
+
+    let requests = server.requests()?;
+    assert_eq!(requests.len(), 3);
+    for (request, speed) in requests.iter().zip(["fast", "ultrafast", "ultrafast"]) {
+        assert_eq!(request.body["service_tier"], speed);
+        assert_eq!(request.body["model"], "gpt-6.2-sol");
+        assert_eq!(
+            request.body["reasoning"],
+            json!({"effort":"high","summary":"auto"})
+        );
+    }
+    let history = requests[2].body["input"].to_string();
+    assert!(history.contains("first speed prompt") && history.contains("second speed prompt"));
+    assert!(!history.contains("/speed"));
+    server.finish()
+}
+
+#[test]
 fn model_picker_manual_entries_only_offer_connected_providers_and_select_their_provider()
 -> io::Result<()> {
     let root = Homes::new()?;
@@ -3803,6 +3887,7 @@ fn write_home(home: &Path, config: &Value, private_directory: bool) -> io::Resul
 #[derive(Clone, Copy)]
 enum ProviderKind {
     Commands,
+    NativeOpenAi,
     Persistence,
     DelegatedSwitch,
     ChildRecovery,
@@ -3837,6 +3922,7 @@ struct ProviderState {
 
 struct Provider {
     endpoint: String,
+    address: SocketAddr,
     events: Arc<Events>,
     state: Arc<Mutex<ProviderState>>,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -3845,7 +3931,8 @@ struct Provider {
 impl Provider {
     fn start(kind: ProviderKind) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
-        let endpoint = format!("http://{}/v1/responses", listener.local_addr()?);
+        let address = listener.local_addr()?;
+        let endpoint = format!("http://{address}/v1/responses");
         listener.set_nonblocking(true)?;
         let events = Arc::new(Events::default());
         let state = Arc::new(Mutex::new(ProviderState::default()));
@@ -3854,6 +3941,7 @@ impl Provider {
         let thread = thread::spawn(move || serve(listener, kind, worker_events, worker_state));
         Ok(Self {
             endpoint,
+            address,
             events,
             state,
             thread: Some(thread),
@@ -3991,6 +4079,12 @@ fn handle_request(
     events: &Events,
     state: &Mutex<ProviderState>,
 ) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(6)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    if matches!(kind, ProviderKind::NativeOpenAi) {
+        return handle_native_openai(stream, state);
+    }
     let request = read_request(&mut stream)?;
     if matches!(kind, ProviderKind::StartupMcp) {
         let result = match request.body["method"].as_str() {
@@ -4034,6 +4128,7 @@ fn handle_request(
         state.requests.len()
     };
     let output = match kind {
+        ProviderKind::NativeOpenAi => unreachable!("native OpenAI uses a TLS request"),
         ProviderKind::StartupMcp => return Err(io::Error::other("MCP request reached provider")),
         ProviderKind::StartupFallback => {
             if request.body["model"] == "failed-primary" {
@@ -4235,19 +4330,51 @@ fn handle_request(
             }
         }
     };
+    complete_response(&mut stream, number, output)
+}
+
+fn handle_native_openai(stream: TcpStream, state: &Mutex<ProviderState>) -> io::Result<()> {
+    let certificate = include_bytes!("../../cocoa-llm/tests/fixtures/chatgpt-cert.der");
+    let key = include_bytes!("../../cocoa-llm/tests/fixtures/chatgpt-key.der");
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.as_slice().into()],
+            PrivatePkcs8KeyDer::from(key.as_slice()).into(),
+        )
+        .map_err(io::Error::other)?;
+    let connection = ServerConnection::new(Arc::new(config)).map_err(io::Error::other)?;
+    let mut stream = StreamOwned::new(connection, stream);
+    let request = read_request(&mut stream)?;
+    assert_eq!(request.authorization, "Bearer fixture-private-key");
+    assert_eq!(request.body["stream"], true);
+    let number = {
+        let mut state = state
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        state.requests.push(request);
+        state.requests.len()
+    };
+    complete_response(
+        &mut stream,
+        number,
+        vec![message(number, &format!("answer-{number}"))],
+    )?;
+    stream.conn.send_close_notify();
+    stream.flush()
+}
+
+fn complete_response(stream: &mut impl Write, number: usize, output: Vec<Value>) -> io::Result<()> {
     let event = json!({"type":"response.completed","response":{
         "id":format!("response_{number}"),"status":"completed","output":output
     }});
     let body = format!("event: response.completed\ndata: {event}\n\n");
-    write_response(&mut stream, "200 OK", "text/event-stream", &body)
+    write_response(stream, "200 OK", "text/event-stream", &body)
 }
 
-fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
+fn read_request(stream: &mut impl Read) -> io::Result<Request> {
     const BODY_MAX: usize = 4 * 1024 * 1024;
     const HEADERS_MAX: usize = 16 * 1024;
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(6)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut bytes = Vec::new();
     let mut buffer = [0; 8192];
@@ -4304,7 +4431,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
 }
 
 fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: &str,
     content_type: &str,
     body: &str,
