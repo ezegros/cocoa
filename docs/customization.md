@@ -68,6 +68,16 @@ The configuration stores the variable name, not its value. The variable must con
 
 Only connect trusted endpoints; they receive the headers you configure. The agent's shell can still access secrets in files and other processes running as you.
 
+### Runtime HTTP grants
+
+Rust callers can supply session-local endpoints and credentials through `cocoa::mcp::HttpGrant::new(url, headers)` and `McpManager::configure_runtime`. The headers are a `BTreeMap<String, secrecy::SecretString>` with complete values. The same endpoint and header restrictions apply as for configured servers, with at most eight headers and 8192 printable ASCII bytes per value. Values cannot have outer whitespace.
+
+`HttpGrant` cannot be serialized, and its debug output omits headers. Cocoa keeps these credentials out of configuration, history and diagnostics. It sends them only as HTTP headers to the granted endpoint, never through process environment variables or credential files. Empty headers mean unauthenticated HTTP. Rejected credentials never fall back to saved OAuth, and runtime grants cannot start browser authorization. Trust the server with the credentials; its tool results are still returned to the agent.
+
+`configure` replaces only persisted grants and preserves runtime connections, including when session construction reapplies native settings. `configure_runtime` replaces all runtime grants and preserves persisted connections. Both reject duplicate names across sources and enforce a combined sixteen-server limit without changing the registry on failure. Every runtime replacement starts disconnected and permanently invalidates old generated functions, even for identical values. Call `connect` or `connect_all` after replacement. An empty runtime map revokes all runtime grants; already-sent calls may finish. `logout` only disconnects runtime grants and does not erase their headers.
+
+Create a new manager for each unrelated session. Clone a manager only when its owners should share credentials and revocations, such as a root and its child agents. Runtime grants add no credential CLI flags or persistent-secret format.
+
 ### Supported servers
 
 Cocoa supports HTTP MCP tools over HTTPS, or plain HTTP on a literal loopback IP. Both stateless and Streamable HTTP servers are supported. Stdio servers, MCP resources and prompts are not supported. Configure at most sixteen servers.

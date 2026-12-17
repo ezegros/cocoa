@@ -36,6 +36,8 @@ impl Session {
     /// Check project paths before allocating the local backend, and finish
     /// environment setup and capability binding before starting JavaScript.
     /// A returned session must be consumed by `close`.
+    /// A supplied MCP manager must belong to this session. Applying native settings
+    /// preserves its runtime grants and rejects names shared by the two sources.
     ///
     /// # Errors
     /// Report invalid configuration, unavailable project paths, adapter setup or

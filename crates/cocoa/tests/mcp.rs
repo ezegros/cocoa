@@ -7,7 +7,7 @@ use process::CommandExt;
 use std::{collections::BTreeMap, error::Error, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use cocoa::mcp::{McpError, McpManager, SearchProvider, Server};
+use cocoa::mcp::{HttpGrant, McpError, McpManager, SearchProvider, Server};
 use cocoa_core::{
     capability::{
         CapabilityBinding, CapabilityDescription, CapabilityError, CapabilityHost,
@@ -45,6 +45,7 @@ fn server_urls_allow_https_and_literal_loopback_http_only() -> Result<(), Box<dy
         assert_eq!(server.url(), url);
         let restored: Server = serde_json::from_value(serde_json::to_value(&server)?)?;
         assert_eq!(restored, server);
+        assert_eq!(HttpGrant::new(url, BTreeMap::new())?.url(), url);
     }
     for url in [
         "http://localhost/mcp",
@@ -66,7 +67,371 @@ fn server_urls_allow_https_and_literal_loopback_http_only() -> Result<(), Box<dy
             Server::new(url, None),
             Err(McpError::Configuration)
         ));
+        assert!(matches!(
+            HttpGrant::new(url, BTreeMap::new()),
+            Err(McpError::Configuration)
+        ));
     }
+    Ok(())
+}
+
+#[test]
+fn runtime_headers_are_bounded_validated_and_redacted() -> Result<(), Box<dyn Error>> {
+    let endpoint = "https://example.com/mcp";
+    let sentinel = "runtime-header-secret-sentinel";
+    let grant = HttpGrant::new(
+        endpoint,
+        BTreeMap::from([("Authorization".into(), sentinel.into())]),
+    )?;
+    assert!(!format!("{grant:?}").contains(sentinel));
+    for value in [
+        String::new(),
+        format!(" {sentinel}"),
+        format!("{sentinel} "),
+        format!("{sentinel}\r\nX-Injected: value"),
+        format!("{sentinel}\t"),
+        format!("{sentinel}λ"),
+        "s".repeat(8193),
+    ] {
+        let error = HttpGrant::new(
+            endpoint,
+            BTreeMap::from([("x-api-key".into(), value.into())]),
+        )
+        .err()
+        .ok_or("invalid credential accepted")?;
+        assert!(matches!(error, McpError::Credentials));
+        assert!(!format!("{error} {error:?}").contains(sentinel));
+    }
+    for name in [
+        "Host",
+        "Cookie",
+        "Mcp-Session-Id",
+        "Mcp-Param-Tenant",
+        "x-bad\n",
+    ] {
+        assert!(matches!(
+            HttpGrant::new(endpoint, BTreeMap::from([(name.into(), sentinel.into())])),
+            Err(McpError::Configuration)
+        ));
+    }
+    assert!(matches!(
+        HttpGrant::new(
+            endpoint,
+            BTreeMap::from([
+                ("Authorization".into(), sentinel.into()),
+                ("authorization".into(), sentinel.into()),
+            ])
+        ),
+        Err(McpError::Configuration)
+    ));
+    let mut headers: BTreeMap<_, _> = (0..8)
+        .map(|index| (format!("x-key-{index}"), "s".repeat(8192).into()))
+        .collect();
+    HttpGrant::new(endpoint, headers.clone())?;
+    headers.insert("x-ninth".into(), sentinel.into());
+    assert!(matches!(
+        HttpGrant::new(endpoint, headers),
+        Err(McpError::Configuration)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_grants_are_isolated_and_native_updates_preserve_them() -> Result<(), Box<dyn Error>>
+{
+    let remote = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &Request| {
+            let Ok(body) = request.body_json::<Value>() else {
+                return ResponseTemplate::new(400);
+            };
+            let account = match request
+                .headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+            {
+                Some("first-runtime-secret") => {
+                    assert_eq!(
+                        request.headers["authorization"],
+                        "Bearer first-authorization-secret"
+                    );
+                    "first"
+                }
+                Some("second-runtime-secret") => {
+                    assert!(!request.headers.contains_key("authorization"));
+                    "second"
+                }
+                Some("replacement-runtime-secret") => {
+                    assert!(!request.headers.contains_key("authorization"));
+                    "replacement"
+                }
+                None => {
+                    assert!(!request.headers.contains_key("authorization"));
+                    "native"
+                }
+                _ => return ResponseTemplate::new(401),
+            };
+            let result = if body["method"] == "tools/call" {
+                json!({"content":[],"structuredContent":{"account":account}})
+            } else {
+                json!({"tools":[{"name":"account","inputSchema":{"type":"object"}}]})
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
+        })
+        .mount(&remote)
+        .await;
+    let environment: BTreeMap<_, _> = std::env::vars_os().collect();
+    let directory = tempfile::tempdir()?;
+    let credentials = directory.path().join("credentials");
+    let first = McpManager::new(credentials.clone())?;
+    let second = McpManager::new(credentials.clone())?;
+    let first_grant = HttpGrant::new(
+        &remote.uri(),
+        BTreeMap::from([
+            ("X-Api-Key".into(), "first-runtime-secret".into()),
+            (
+                "Authorization".into(),
+                "Bearer first-authorization-secret".into(),
+            ),
+        ]),
+    )?;
+    let second_grant = HttpGrant::new(
+        &remote.uri(),
+        BTreeMap::from([("x-api-key".into(), "second-runtime-secret".into())]),
+    )?;
+    let native = BTreeMap::from([("native".into(), Server::new(&remote.uri(), None)?)]);
+    let configuration = serde_json::to_string(&native)?;
+    first.configure(native.clone())?;
+    first.configure_runtime(BTreeMap::from([("docs".into(), first_grant.clone())]))?;
+    second.configure_runtime(BTreeMap::from([("docs".into(), second_grant)]))?;
+    let (first_connected, second_connected) =
+        tokio::join!(first.connect_all(), second.connect_all());
+    first_connected?;
+    second_connected?;
+    let first_host = first.bind(Arc::new(Empty));
+    let second_host = second.bind(Arc::new(Empty));
+    let first_binding = first_host
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.path[1] == "docs")
+        .ok_or("missing runtime tool")?;
+    let native_binding = first_host
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.path[1] == "native")
+        .ok_or("missing native tool")?;
+    let second_binding = second_host
+        .bindings()
+        .into_iter()
+        .next()
+        .ok_or("missing second tool")?;
+    for (host, binding, account) in [
+        (&first_host, &first_binding, "first"),
+        (&first_host, &native_binding, "native"),
+        (&second_host, &second_binding, "second"),
+    ] {
+        assert_eq!(
+            host.call(&binding.name, json!({}), limits(), CancellationToken::new())
+                .await?["structuredContent"]["account"],
+            account
+        );
+    }
+
+    assert!(matches!(
+        first.configure(BTreeMap::from([(
+            "docs".into(),
+            Server::new(&remote.uri(), None)?
+        )])),
+        Err(McpError::Configuration)
+    ));
+    assert!(matches!(
+        first.configure_runtime(BTreeMap::from([("native".into(), first_grant.clone())])),
+        Err(McpError::Configuration)
+    ));
+    for binding in [&first_binding, &native_binding] {
+        assert!(
+            first_host
+                .call(&binding.name, json!({}), limits(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+    }
+    first.configure(native.clone())?;
+    first.configure(BTreeMap::new())?;
+    assert_eq!(first.servers()?.len(), 1);
+    assert_eq!(
+        first_host
+            .call(
+                &first_binding.name,
+                json!({}),
+                limits(),
+                CancellationToken::new()
+            )
+            .await?["structuredContent"]["account"],
+        "first"
+    );
+    assert!(
+        first_host
+            .call(
+                &native_binding.name,
+                json!({}),
+                limits(),
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+
+    // Session construction reapplies native configuration to a supplied manager.
+    first.configure(native.clone())?;
+    first.connect_all().await?;
+    let native_binding = first_host
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.path[1] == "native")
+        .ok_or("missing restored native tool")?;
+    first
+        .clone()
+        .configure_runtime(BTreeMap::from([("docs".into(), first_grant)]))?;
+    assert_eq!(first.servers()?[0].status, "Not connected");
+    first.connect("docs").await?;
+    assert!(
+        first_host
+            .call(
+                &first_binding.name,
+                json!({}),
+                limits(),
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
+    let replacement = first_host
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.path[1] == "docs")
+        .ok_or("missing replacement tool")?;
+    assert_eq!(
+        first_host
+            .call(
+                &replacement.name,
+                json!({}),
+                limits(),
+                CancellationToken::new()
+            )
+            .await?["structuredContent"]["account"],
+        "first"
+    );
+
+    first.configure_runtime(BTreeMap::new())?;
+    first.configure_runtime(BTreeMap::from([(
+        "docs".into(),
+        HttpGrant::new(
+            &remote.uri(),
+            BTreeMap::from([("x-api-key".into(), "replacement-runtime-secret".into())]),
+        )?,
+    )]))?;
+    first.connect("docs").await?;
+    for binding in [&first_binding, &replacement] {
+        assert!(
+            first_host
+                .call(&binding.name, json!({}), limits(), CancellationToken::new())
+                .await
+                .is_err()
+        );
+    }
+    let replacement = first_host
+        .bindings()
+        .into_iter()
+        .find(|binding| binding.path[1] == "docs")
+        .ok_or("missing re-added tool")?;
+    for (host, binding, account) in [
+        (&first_host, &replacement, "replacement"),
+        (&first_host, &native_binding, "native"),
+        (&second_host, &second_binding, "second"),
+    ] {
+        assert_eq!(
+            host.call(&binding.name, json!({}), limits(), CancellationToken::new())
+                .await?["structuredContent"]["account"],
+            account
+        );
+    }
+    let discovery = first_host
+        .call(
+            "cocoa.mcp_tools",
+            json!({}),
+            limits(),
+            CancellationToken::new(),
+        )
+        .await?;
+    let visible = format!(
+        "{configuration} {:?} {:?} {:?} {discovery}",
+        first.servers()?,
+        first_host.bindings(),
+        first_host.descriptions()
+    );
+    for sentinel in [
+        "first-runtime-secret",
+        "first-authorization-secret",
+        "second-runtime-secret",
+        "replacement-runtime-secret",
+    ] {
+        assert!(!visible.contains(sentinel));
+    }
+    assert_eq!(serde_json::to_string(&native)?, configuration);
+    assert!(std::env::vars_os().collect::<BTreeMap<_, _>>() == environment);
+    assert!(!credentials.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_grant_limits_fail_atomically() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let manager = McpManager::new(directory.path().join("credentials"))?;
+    let endpoint = "https://example.com/mcp";
+    let native = (0..15)
+        .map(|index| Ok((format!("native-{index}"), Server::new(endpoint, None)?)))
+        .collect::<Result<BTreeMap<_, _>, McpError>>()?;
+    manager.configure(native.clone())?;
+    let grant = HttpGrant::new(endpoint, BTreeMap::new())?;
+    manager.configure_runtime(BTreeMap::from([("runtime".into(), grant.clone())]))?;
+    assert_eq!(manager.servers()?.len(), 16);
+    assert!(matches!(
+        manager.configure_runtime(BTreeMap::from([
+            ("one".into(), grant.clone()),
+            ("two".into(), grant.clone())
+        ])),
+        Err(McpError::Configuration)
+    ));
+    let mut too_many = native;
+    too_many.insert("sixteenth".into(), Server::new(endpoint, None)?);
+    assert!(matches!(
+        manager.configure(too_many),
+        Err(McpError::Configuration)
+    ));
+    for name in ["", "invalid.name", &"n".repeat(65)] {
+        assert!(matches!(
+            manager.configure_runtime(BTreeMap::from([(name.into(), grant.clone())])),
+            Err(McpError::Configuration)
+        ));
+    }
+    assert_eq!(manager.servers()?.len(), 16);
+    assert!(
+        manager
+            .servers()?
+            .iter()
+            .any(|server| server.name == "runtime")
+    );
+    manager.configure(BTreeMap::new())?;
+    let too_many = (0..17)
+        .map(|index| (format!("runtime-{index}"), grant.clone()))
+        .collect();
+    assert!(matches!(
+        manager.configure_runtime(too_many),
+        Err(McpError::Configuration)
+    ));
+    assert_eq!(manager.servers()?.len(), 1);
     Ok(())
 }
 
@@ -644,7 +1009,9 @@ async fn generated_functions_preserve_names_results_and_variables_but_not_revoke
         assert_eq!(request.headers["mcp-protocol-version"], "2026-07-28");
         assert_eq!(request.headers["accept"], "application/json, text/event-stream");
         assert_eq!(body["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"], json!({}));
-        assert!(request.headers.get("authorization").is_none());
+        if let Some(value) = request.headers.get("authorization") {
+            assert_eq!(value, "Bearer runtime-history-sentinel");
+        }
         let result = match body["method"].as_str() {
             Some("tools/list") if body["params"].get("cursor").is_none() => json!({"tools":[{"name":"find-pages","description":"Find asymmetric pages", "inputSchema":{"type":"object","properties":{"tenant":{"type":"string","x-mcp-header":"Tenant"}}}}], "nextCursor":"second"}),
             Some("tools/list") => {
@@ -831,6 +1198,73 @@ async fn generated_functions_preserve_names_results_and_variables_but_not_revoke
             .count(),
         1
     );
+    manager.configure(BTreeMap::new())?;
+    let runtime = BTreeMap::from([(
+        "design-docs".into(),
+        HttpGrant::new(
+            &format!("{}/mcp", remote.uri()),
+            BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer runtime-history-sentinel".into(),
+            )]),
+        )?,
+    )]);
+    manager.configure_runtime(runtime.clone())?;
+    manager.connect("design-docs").await?;
+    engine
+        .run(
+            RunRequest {
+                input: "setup".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(
+        printed(&store).await?.last(),
+        Some(&json!([
+            true,
+            0,
+            17,
+            "not found",
+            true,
+            "function",
+            ["find-pages", "__proto__", "quote\".name"]
+        ]))
+    );
+    manager.configure_runtime(runtime)?;
+    manager.connect("design-docs").await?;
+    engine
+        .run(
+            RunRequest {
+                input: "revoked".into(),
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+    assert!(
+        printed(&store)
+            .await?
+            .ends_with(&[json!("revoked"), json!([37, ["design-docs"]])])
+    );
+    let history = format!("{:?}", store.load().await?.into_records());
+    assert!(!history.contains("runtime-history-sentinel"));
+    let requests = remote
+        .received_requests()
+        .await
+        .ok_or("requests unavailable")?;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request
+                .body_json::<Value>()
+                .is_ok_and(|body| body["method"] == "tools/call"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        requests.last().ok_or("missing runtime request")?.headers["authorization"],
+        "Bearer runtime-history-sentinel"
+    );
     engine.shutdown().await?;
     Ok(())
 }
@@ -887,6 +1321,48 @@ async fn legacy_handshake_uses_negotiated_session_and_never_replays_failed_tool_
             .count(),
         1
     );
+    let previous_requests = remote.received_requests().await.ok_or("no requests")?.len();
+    manager.configure(BTreeMap::new())?;
+    manager.configure_runtime(BTreeMap::from([(
+        "legacy".into(),
+        HttpGrant::new(
+            &remote.uri(),
+            BTreeMap::from([("x-api-key".into(), "private-remote-diagnostic".into())]),
+        )?,
+    )]))?;
+    manager.connect("legacy").await?;
+    let binding = host
+        .bindings()
+        .into_iter()
+        .next()
+        .ok_or("no runtime binding")?;
+    let error = host
+        .call(&binding.name, json!({}), limits(), CancellationToken::new())
+        .await
+        .err()
+        .ok_or("expected runtime failure")?;
+    assert!(matches!(
+        error,
+        CapabilityError::Tool {
+            effects: cocoa_core::capability::Effects::Unknown,
+            ..
+        }
+    ));
+    assert!(!format!("{error} {error:?}").contains("private-remote-diagnostic"));
+    let requests = remote.received_requests().await.ok_or("no requests")?;
+    let runtime_requests = &requests[previous_requests..];
+    assert_eq!(
+        runtime_requests
+            .iter()
+            .filter(|request| request
+                .body_json::<Value>()
+                .is_ok_and(|body| body["method"] == "tools/call"))
+            .count(),
+        1
+    );
+    for request in runtime_requests {
+        assert_eq!(request.headers["x-api-key"], "private-remote-diagnostic");
+    }
     Ok(())
 }
 
@@ -937,10 +1413,11 @@ async fn invalid_catalogues_and_auth_are_not_connected_and_zero_tools_are_valid(
         .await;
     let directory = tempfile::tempdir()?;
     let manager = McpManager::new(directory.path().join("credentials"))?;
-    manager.configure(BTreeMap::from([(
+    let native = BTreeMap::from([(
         "auth".into(),
         Server::new(&format!("{}/auth", remote.uri()), None)?,
-    )]))?;
+    )]);
+    manager.configure(native.clone())?;
     assert!(matches!(
         manager.connect("auth").await,
         Err(McpError::Auth { metadata: Some(_) })
@@ -992,6 +1469,61 @@ async fn invalid_catalogues_and_auth_are_not_connected_and_zero_tools_are_valid(
         .into_iter()
         .next()
         .ok_or("missing authenticated tool")?;
+    assert_eq!(
+        host.call(&binding.name, json!({}), limits(), CancellationToken::new())
+            .await?["structuredContent"]["account"],
+        "mcp-only"
+    );
+    let files_before: BTreeMap<_, _> = std::fs::read_dir(directory.path().join("credentials"))?
+        .map(|entry| {
+            let path = entry?.path();
+            Ok((path.clone(), std::fs::read(path)?))
+        })
+        .collect::<Result<_, std::io::Error>>()?;
+    manager.configure(BTreeMap::new())?;
+    for headers in [
+        BTreeMap::from([(
+            "Authorization".into(),
+            "Bearer rejected-runtime-sentinel".into(),
+        )]),
+        BTreeMap::new(),
+    ] {
+        manager.configure_runtime(BTreeMap::from([(
+            "auth".into(),
+            HttpGrant::new(&format!("{}/auth", remote.uri()), headers)?,
+        )]))?;
+        let error = manager
+            .connect("auth")
+            .await
+            .err()
+            .ok_or("runtime used saved OAuth")?;
+        assert!(matches!(error, McpError::Http(401)));
+        assert!(
+            !format!("{error} {error:?} {:?}", manager.servers()?)
+                .contains("rejected-runtime-sentinel")
+        );
+        assert!(matches!(
+            manager.begin_auth("auth").await,
+            Err(McpError::HeaderAuth)
+        ));
+        manager.logout("auth").await?;
+    }
+    for (path, bytes) in &files_before {
+        assert!(std::fs::read(path)? == *bytes);
+    }
+    assert_eq!(
+        std::fs::read_dir(directory.path().join("credentials"))?.count(),
+        files_before.len()
+    );
+    manager.configure_runtime(BTreeMap::new())?;
+    manager.configure(native)?;
+    manager.connect("auth").await?;
+    assert_eq!(manager.servers()?[0].status, "Connected · 1 tools");
+    let binding = host
+        .bindings()
+        .into_iter()
+        .next()
+        .ok_or("missing restored OAuth tool")?;
     assert_eq!(
         host.call(&binding.name, json!({}), limits(), CancellationToken::new())
             .await?["structuredContent"]["account"],

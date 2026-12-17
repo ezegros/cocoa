@@ -1,6 +1,7 @@
 //! Bounded HTTP MCP connections, resource-bound OAuth and generated REPL functions.
-//! Configuration is an explicit user grant. No subprocesses, prompts, resources,
-//! sampling, elicitation or background server-initiated execution are supported.
+//! Persisted configuration and runtime-only HTTP grants authorize tool access.
+//! No subprocesses, prompts, resources, sampling, elicitation or background
+//! server-initiated execution are supported.
 
 pub mod presets;
 
@@ -30,7 +31,7 @@ use reqwest::{
     Client, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -53,6 +54,15 @@ pub struct Server {
     headers_env: BTreeMap<String, String>,
 }
 
+/// Runtime-only HTTP grant with in-memory credentials, never serialized or saved.
+/// Empty headers mean unauthenticated HTTP, not permission to use saved OAuth.
+/// Cloning copies the grant, but installing it always creates fresh tool authority.
+#[derive(Clone)]
+pub struct HttpGrant {
+    url: String,
+    headers: HeaderMap,
+}
+
 /// Sanitized local/protocol errors. Remote response bodies never become diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -64,11 +74,9 @@ pub enum McpError {
     Preset,
     #[error("MCP server requires authentication")]
     Auth { metadata: Option<String> },
-    #[error(
-        "MCP header credentials are missing or invalid; check headers_env environment variables"
-    )]
+    #[error("MCP header credentials are missing or invalid")]
     Credentials,
-    #[error("MCP OAuth is disabled when headers_env is configured")]
+    #[error("MCP OAuth is disabled for explicit HTTP header grants")]
     HeaderAuth,
     #[error("MCP server returned HTTP {0}")]
     Http(u16),
@@ -140,6 +148,7 @@ impl<'de> Deserialize<'de> for SearchProvider {
 }
 
 /// Session-owned connection/catalogue registry shared by root and child agents.
+/// Clones share grants and revocations; use a new manager for an unrelated session.
 #[derive(Clone)]
 pub struct McpManager {
     shared: Arc<Shared>,
@@ -158,9 +167,14 @@ struct Shared {
 
 struct Entry {
     identity: u64,
-    server: Server,
+    grant: Grant,
     state: RwLock<Connection>,
     connecting: tokio::sync::Mutex<()>,
+}
+
+enum Grant {
+    Persisted(Server),
+    Runtime(HttpGrant),
 }
 
 #[derive(Clone)]
@@ -287,7 +301,7 @@ impl Server {
     /// # Errors
     /// Reject unsafe endpoints, malformed grant IDs or client IDs.
     pub fn validate(&self) -> Result<(), McpError> {
-        let url = Url::parse(&self.url).map_err(|_| McpError::Configuration)?;
+        validate_endpoint(&self.url)?;
         let mut header_names = BTreeSet::new();
         if self.headers_env.len() > 8 || !self.headers_env.is_empty() && self.client_id.is_some() {
             return Err(McpError::Configuration);
@@ -308,9 +322,6 @@ impl Server {
         }
         if self.id.len() != 32
             || !self.id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || self.url.len() > 2048
-            || !safe_url(&url)
-            || url.query().is_some()
             || self.client_id.as_ref().is_some_and(|id| {
                 id.is_empty() || id.len() > 2048 || !id.bytes().all(|byte| byte.is_ascii_graphic())
             })
@@ -342,6 +353,54 @@ impl<'de> Deserialize<'de> for Server {
         };
         server.validate().map_err(serde::de::Error::custom)?;
         Ok(server)
+    }
+}
+
+impl HttpGrant {
+    /// Bind explicit headers to an HTTPS or literal-loopback HTTP endpoint.
+    /// Values include any authentication scheme, such as `Bearer `. This does not
+    /// access the network, environment or credential files. Only HTTP requests to
+    /// this endpoint receive the values; redirects are never followed.
+    ///
+    /// # Errors
+    /// Reject endpoints containing credentials, queries or fragments, more than
+    /// eight headers, case-insensitive duplicates, or names other than Authorization
+    /// and X-*. Values must be 1–8192 printable ASCII bytes without outer whitespace.
+    pub fn new(url: &str, headers: BTreeMap<String, SecretString>) -> Result<Self, McpError> {
+        validate_endpoint(url)?;
+        if headers.len() > 8 {
+            return Err(McpError::Configuration);
+        }
+        let mut values = HeaderMap::new();
+        for (name, value) in headers {
+            let name =
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| McpError::Configuration)?;
+            if !(name == reqwest::header::AUTHORIZATION || name.as_str().starts_with("x-"))
+                || values.contains_key(&name)
+            {
+                return Err(McpError::Configuration);
+            }
+            values.insert(name, credential_header(value.expose_secret())?);
+        }
+        Ok(Self {
+            url: url.to_owned(),
+            headers: values,
+        })
+    }
+
+    /// Exact endpoint to which this runtime grant is bound.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl std::fmt::Debug for HttpGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HttpGrant")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
     }
 }
 
@@ -391,11 +450,14 @@ impl McpManager {
         Ok(())
     }
 
-    /// Atomically replace user grants. Unchanged entries retain their connections.
-    /// Old functions retain old IDs and cannot resolve to replacement endpoints.
+    /// Atomically replace persisted grants, preserving runtime grants and their
+    /// connections. Unchanged persisted entries also retain their connections.
+    /// Removed or changed entries permanently invalidate their generated functions,
+    /// even if the same configuration is later restored. Already-sent calls may finish.
     ///
     /// # Errors
-    /// Reject invalid/duplicate IDs, names, bounds or unavailable registry locks.
+    /// Reject invalid/duplicate IDs, names shared with runtime grants, more than
+    /// sixteen total grants, or unavailable registry locks. Failure changes nothing.
     pub fn configure(&self, servers: BTreeMap<String, Server>) -> Result<(), McpError> {
         validate_servers(&servers)?;
         let mut entries = self
@@ -403,21 +465,71 @@ impl McpManager {
             .entries
             .write()
             .map_err(|_| McpError::Unavailable)?;
-        let mut next = BTreeMap::new();
+        let mut next: BTreeMap<_, _> = entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.grant, Grant::Runtime(_)))
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        if next.len() + servers.len() > 16 || servers.keys().any(|name| next.contains_key(name)) {
+            return Err(McpError::Configuration);
+        }
         for (name, server) in servers {
             let entry = entries
                 .get(&name)
-                .filter(|entry| entry.server == server)
+                .filter(
+                    |entry| matches!(&entry.grant, Grant::Persisted(current) if *current == server),
+                )
                 .cloned()
                 .unwrap_or_else(|| {
                     Arc::new(Entry {
                         identity: self.shared.grants.fetch_add(1, Ordering::Relaxed),
-                        server,
+                        grant: Grant::Persisted(server),
                         state: RwLock::new(Connection::Disconnected),
                         connecting: tokio::sync::Mutex::new(()),
                     })
                 });
             next.insert(name, entry);
+        }
+        *entries = next;
+        Ok(())
+    }
+
+    /// Atomically replace all runtime HTTP grants, leaving persisted grants intact.
+    /// Every runtime entry starts disconnected with fresh authority, even when its
+    /// endpoint and headers are unchanged. Old generated functions never regain
+    /// access. An empty map revokes all runtime grants. Already-sent calls may finish.
+    /// No environment variables or credential files are read or written.
+    ///
+    /// # Errors
+    /// Reject invalid names, names shared with persisted grants, more than sixteen
+    /// total grants, or unavailable registry locks. Failure changes nothing.
+    pub fn configure_runtime(&self, grants: BTreeMap<String, HttpGrant>) -> Result<(), McpError> {
+        if grants.len() > 16 || grants.keys().any(|name| !valid_server_name(name)) {
+            return Err(McpError::Configuration);
+        }
+        let mut entries = self
+            .shared
+            .entries
+            .write()
+            .map_err(|_| McpError::Unavailable)?;
+        let mut next: BTreeMap<_, _> = entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.grant, Grant::Persisted(_)))
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        if next.len() + grants.len() > 16 || grants.keys().any(|name| next.contains_key(name)) {
+            return Err(McpError::Configuration);
+        }
+        for (name, grant) in grants {
+            next.insert(
+                name,
+                Arc::new(Entry {
+                    identity: self.shared.grants.fetch_add(1, Ordering::Relaxed),
+                    grant: Grant::Runtime(grant),
+                    state: RwLock::new(Connection::Disconnected),
+                    connecting: tokio::sync::Mutex::new(()),
+                }),
+            );
         }
         *entries = next;
         Ok(())
@@ -446,7 +558,7 @@ impl McpManager {
             .iter()
             .map(|(name, entry)| {
                 let state = entry.state.read().map_err(|_| McpError::Unavailable)?;
-                let (status, tools) = if !entry.server.enabled {
+                let (status, tools) = if !entry.grant.enabled() {
                     ("Disabled".into(), Vec::new())
                 } else {
                     match &*state {
@@ -462,7 +574,7 @@ impl McpManager {
                     name: name.clone(),
                     status,
                     tools,
-                    enabled: entry.server.enabled,
+                    enabled: entry.grant.enabled(),
                 })
             })
             .collect()
@@ -480,7 +592,7 @@ impl McpManager {
             .read()
             .map_err(|_| McpError::Unavailable)?
             .iter()
-            .filter(|(_, entry)| entry.server.enabled)
+            .filter(|(_, entry)| entry.grant.enabled())
             .map(|(name, _)| name.clone())
             .collect();
         let mut connections = stream::iter(names)
@@ -542,20 +654,21 @@ impl McpManager {
     /// Begin explicit browser authorization using this endpoint's challenge metadata.
     ///
     /// # Errors
-    /// Reject disabled/missing grants, discovery, registration or storage failure.
+    /// Reject runtime or environment-header grants, disabled/missing grants,
+    /// discovery, registration or storage failure.
     pub async fn begin_auth(&self, name: &str) -> Result<McpLogin, McpError> {
         let entry = self.entry(name)?;
-        if !entry.server.headers_env.is_empty() {
-            return Err(McpError::HeaderAuth);
-        }
+        let server = entry.grant.oauth_server().ok_or(McpError::HeaderAuth)?;
         let hint = match &*entry.state.read().map_err(|_| McpError::Unavailable)? {
             Connection::NeedsAuth(hint) => hint.clone(),
             _ => None,
         };
-        Ok(self.oauth(&entry.server)?.begin(hint.as_deref()).await?)
+        Ok(self.oauth(server)?.begin(hint.as_deref()).await?)
     }
 
-    /// Delete only this server's local credentials and disconnect its catalogue.
+    /// Delete only this server's saved OAuth credentials and disconnect its catalogue.
+    /// Header grants only disconnect; environment and runtime values are unchanged.
+    /// Revoke runtime authority with [`Self::configure_runtime`] instead.
     ///
     /// # Errors
     /// Report unavailable grants or protected storage failure.
@@ -568,8 +681,8 @@ impl McpManager {
             .get(name)
             .cloned()
             .ok_or(McpError::Unavailable)?;
-        if entry.server.headers_env.is_empty() {
-            self.oauth(&entry.server)?.logout().await?;
+        if let Some(server) = entry.grant.oauth_server() {
+            self.oauth(server)?.logout().await?;
         }
         *entry.state.write().map_err(|_| McpError::Unavailable)? = Connection::Disconnected;
         Ok(())
@@ -589,7 +702,7 @@ impl McpManager {
             .read()
             .map_err(|_| McpError::Unavailable)?
             .get(name)
-            .filter(|entry| entry.server.enabled)
+            .filter(|entry| entry.grant.enabled())
             .cloned()
             .ok_or(McpError::Unavailable)
     }
@@ -609,7 +722,7 @@ impl McpManager {
             .read()
             .map_err(|_| McpError::Unavailable)?;
         let mut bindings = Vec::new();
-        for (name, entry) in entries.iter().filter(|(_, entry)| entry.server.enabled) {
+        for (name, entry) in entries.iter().filter(|(_, entry)| entry.grant.enabled()) {
             if let Connection::Connected { tools, .. } =
                 &*entry.state.read().map_err(|_| McpError::Unavailable)?
             {
@@ -634,7 +747,7 @@ impl McpManager {
             .read()
             .map_err(|_| McpError::Unavailable)?
             .values()
-            .find(|entry| entry.identity == identity && entry.server.enabled)
+            .find(|entry| entry.identity == identity && entry.grant.enabled())
             .cloned()
             .ok_or(McpError::Unavailable)?;
         let (tool, transport) = match &*entry.state.read().map_err(|_| McpError::Unavailable)? {
@@ -773,7 +886,6 @@ impl McpManager {
             .acquire()
             .await
             .map_err(|_| McpError::Unavailable)?;
-        let server = &grant.server;
         let notification = method.starts_with("notifications/");
         let id = self.shared.requests.fetch_add(1, Ordering::Relaxed);
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
@@ -788,7 +900,7 @@ impl McpManager {
         let mut request = self
             .shared
             .http
-            .post(&server.url)
+            .post(grant.grant.url())
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", &transport.version)
             .header("Mcp-Method", method)
@@ -800,23 +912,19 @@ impl McpManager {
         if let Some(session) = &transport.session {
             request = request.header("Mcp-Session-Id", session);
         }
-        if server.headers_env.is_empty() {
+        if let Some(server) = grant.grant.oauth_server() {
             if let Some(token) = self.oauth(server)?.access_token().await? {
                 request = request.bearer_auth(token.expose_secret());
             }
         } else {
-            for (name, reference) in &server.headers_env {
-                let value = std::env::var(reference).map_err(|_| McpError::Credentials)?;
-                if value.is_empty()
-                    || value.len() > 8192
-                    || value.trim() != value
-                    || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-                {
-                    return Err(McpError::Credentials);
+            match &grant.grant {
+                Grant::Persisted(server) => {
+                    for (name, reference) in &server.headers_env {
+                        let value = std::env::var(reference).map_err(|_| McpError::Credentials)?;
+                        request = request.header(name, credential_header(&value)?);
+                    }
                 }
-                let mut value = HeaderValue::from_str(&value).map_err(|_| McpError::Credentials)?;
-                value.set_sensitive(true);
-                request = request.header(name, value);
+                Grant::Runtime(server) => request = request.headers(server.headers.clone()),
             }
         }
         {
@@ -827,7 +935,7 @@ impl McpManager {
                 .map_err(|_| McpError::Unavailable)?;
             let entry = entries
                 .values()
-                .find(|entry| entry.identity == grant.identity && entry.server.enabled)
+                .find(|entry| entry.identity == grant.identity && entry.grant.enabled())
                 .ok_or(McpError::Unavailable)?;
             if method == "tools/call" {
                 let state = entry.state.read().map_err(|_| McpError::Unavailable)?;
@@ -839,7 +947,7 @@ impl McpManager {
         }
         let response = request.send().await.map_err(|_| McpError::Network)?;
         if response.status().as_u16() == 401 {
-            if !server.headers_env.is_empty() {
+            if grant.grant.oauth_server().is_none() {
                 return Err(McpError::Http(401));
             }
             let metadata = response
@@ -1124,6 +1232,29 @@ impl CapabilityHost for McpCapabilities {
     }
 }
 
+impl Grant {
+    fn url(&self) -> &str {
+        match self {
+            Self::Persisted(server) => &server.url,
+            Self::Runtime(server) => &server.url,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        match self {
+            Self::Persisted(server) => server.enabled,
+            Self::Runtime(_) => true,
+        }
+    }
+
+    fn oauth_server(&self) -> Option<&Server> {
+        match self {
+            Self::Persisted(server) if server.headers_env.is_empty() => Some(server),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn safe_url(url: &Url) -> bool {
     (url.scheme() == "https"
         || url.scheme() == "http"
@@ -1216,6 +1347,27 @@ pub(crate) async fn read_response(
         serde_json::from_slice(&bytes).map_err(|_| McpError::Protocol)?,
         id,
     )
+}
+
+fn validate_endpoint(endpoint: &str) -> Result<(), McpError> {
+    let url = Url::parse(endpoint).map_err(|_| McpError::Configuration)?;
+    if endpoint.len() > 2048 || !safe_url(&url) || url.query().is_some() {
+        return Err(McpError::Configuration);
+    }
+    Ok(())
+}
+
+fn credential_header(value: &str) -> Result<HeaderValue, McpError> {
+    if value.is_empty()
+        || value.len() > 8192
+        || value.trim() != value
+        || !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    {
+        return Err(McpError::Credentials);
+    }
+    let mut value = HeaderValue::from_str(value).map_err(|_| McpError::Credentials)?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 fn rpc_result(mut value: Value, id: u64) -> Result<Value, McpError> {
