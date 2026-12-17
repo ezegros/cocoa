@@ -19,6 +19,8 @@ pub struct UsageLedger {
     /// Latest root response with reported usage, retaining the previous response
     /// while a new request has not reported counters. Compaction is excluded.
     pub latest_root_usage: Option<cocoa_core::model::Usage>,
+    /// Latest completed root response, independent of token availability.
+    pub latest_root_service: Option<UsageRequest>,
 }
 
 /// Settings and latest counters for one transport attempt, including retries.
@@ -87,6 +89,17 @@ impl SessionAttachment {
                 .map(|text| decode_update(&text).map(|update| update.usage))
                 .transpose()?
                 .flatten();
+            let latest_service: Option<(String, String)> = sqlx::query_as(
+                "SELECT settings_json, update_json FROM (SELECT id, agent_id, purpose_json, \
+                 settings_json, update_json FROM model_requests WHERE session_id = ? \
+                 ORDER BY id DESC LIMIT 4096) WHERE agent_id = ? AND purpose_json = '\"response\"' \
+                 AND octet_length(settings_json) <= 16384 AND octet_length(update_json) <= 16384 \
+                 AND json_extract(update_json, '$.outcome') = 'completed' ORDER BY id DESC LIMIT 1",
+            )
+            .bind(session)
+            .bind(i64::from(attachment.root_agent()))
+            .fetch_optional(&mut *transaction)
+            .await?;
             let sizes: Vec<i64> = sqlx::query_scalar(
                 "SELECT octet_length(settings_json) + octet_length(update_json) \
                  FROM model_requests WHERE session_id = ? \
@@ -136,18 +149,14 @@ impl SessionAttachment {
             tokio::task::spawn_blocking(move || {
                 let mut requests = Vec::with_capacity(rows.len());
                 for (settings, update) in rows {
-                    requests.push(UsageRequest {
-                        settings: serde_json::from_str(&settings).map_err(|_| {
-                            PersistenceError::InvalidData("request accounting settings")
-                        })?,
-                        update: decode_update(&update)?,
-                    });
+                    requests.push(decode_request(settings, update)?);
                 }
                 Ok(UsageLedger {
                     settings,
                     requests,
                     complete: covered && fits && !legacy,
                     latest_root_usage,
+                    latest_root_service: latest_service.map(|(settings, update)| decode_request(settings, update)).transpose()?,
                 })
             })
             .await?
@@ -159,6 +168,14 @@ impl SessionAttachment {
 fn decode_update(text: &str) -> Result<RequestUpdate, PersistenceError> {
     serde_json::from_str(text)
         .map_err(|_| PersistenceError::InvalidData("request accounting update"))
+}
+
+fn decode_request(settings: String, update: String) -> Result<UsageRequest, PersistenceError> {
+    Ok(UsageRequest {
+        settings: serde_json::from_str(&settings)
+            .map_err(|_| PersistenceError::InvalidData("request accounting settings"))?,
+        update: decode_update(&update)?,
+    })
 }
 
 const USAGE_ROWS_MAX: usize = 4096;

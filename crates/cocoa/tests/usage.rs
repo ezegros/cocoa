@@ -50,11 +50,12 @@ fn prices_exact_models_and_cache_categories_without_double_counting() {
             provider: provider.into(),
             ..request_settings()
         });
-        assert_eq!(
-            pricing.evaluate(&ledger).approximate_usd,
-            Some(3.7),
-            "{provider}"
-        );
+        ledger.requests[0].update.reported_service_tier = Some("priority".into());
+        ledger.latest_root_service = Some(ledger.requests[0].clone());
+        let snapshot = pricing.evaluate(&ledger);
+        assert_eq!(snapshot.approximate_usd, Some(3.7), "{provider}");
+        assert_eq!(snapshot.last_service, None, "{provider}");
+        assert!(!snapshot.unpriced_service, "{provider}");
     }
 }
 
@@ -78,6 +79,44 @@ fn incomplete_coverage_and_missing_usage_never_publish_partial_totals() {
     ledger.requests[0].update.usage_complete = true;
     ledger.requests[0].settings = None;
     assert_eq!(pricing.evaluate(&ledger).approximate_usd, None);
+}
+
+#[test]
+fn premium_or_unknown_service_hides_the_full_total_but_keeps_cache_and_downgrade() {
+    use cocoa_llm::SpeedMode::Ultrafast;
+    let mut ledger = ledger();
+    let mut accelerated = ledger.requests[0].clone();
+    accelerated.settings = Some(RequestSettings {
+        speed: Some(Ultrafast),
+        wire_service_tier: Some("ultrafast".into()),
+        ..request_settings()
+    });
+    for (reported, price, label) in [
+        (Some("default"), Some(7.4), "Ultrafast → Standard"),
+        (Some("priority"), None, "Ultrafast → Fast"),
+        (None, None, "Ultrafast → unknown"),
+    ] {
+        accelerated.update.reported_service_tier = reported.map(str::to_owned);
+        ledger.requests.truncate(1);
+        ledger.requests.push(accelerated.clone());
+        ledger.latest_root_service = Some(accelerated.clone());
+        let snapshot = prices().evaluate(&ledger);
+        assert_eq!(snapshot.approximate_usd, price);
+        assert_eq!(snapshot.unpriced_service, price.is_none());
+        assert_eq!(snapshot.cache_hit_percent, Some(25.0));
+        assert_eq!(snapshot.last_service.as_deref(), Some(label));
+    }
+    // The project can default to premium even outside the selector's allowlist.
+    accelerated.settings = Some(request_settings());
+    ledger.requests[1] = accelerated.clone();
+    ledger.latest_root_service = Some(accelerated);
+    let snapshot = prices().evaluate(&ledger);
+    assert!(
+        snapshot.unpriced_service,
+        "omission can inherit a premium project default"
+    );
+    assert_eq!(snapshot.approximate_usd, None);
+    assert_eq!(snapshot.cache_hit_percent, Some(25.0));
 }
 
 #[test]
@@ -489,6 +528,7 @@ fn ledger() -> UsageLedger {
         }],
         complete: true,
         latest_root_usage: Some(usage()),
+        latest_root_service: None,
     }
 }
 
@@ -508,6 +548,7 @@ fn update() -> RequestUpdate {
         usage: Some(usage()),
         usage_complete: true,
         outcome: Some(RequestOutcome::Completed),
+        reported_service_tier: Some("default".into()),
         ..RequestUpdate::default()
     }
 }

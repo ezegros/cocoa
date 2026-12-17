@@ -3,17 +3,23 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use cocoa_core::model::Usage;
-use cocoa_llm::ProviderKind;
+use cocoa_llm::{ProviderKind, SpeedMode};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::persistence::{PersistenceError, SessionAttachment, StoredSessionSettings, UsageLedger};
+use crate::persistence::{
+    PersistenceError, SessionAttachment, StoredSessionSettings, UsageLedger, UsageRequest,
+};
 
 /// Unknown values stay absent. USD is an advertised-rate approximation, not a bill.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageSnapshot {
     pub cache_hit_percent: Option<f64>,
     pub approximate_usd: Option<f64>,
+    /// The ledger includes service we cannot price using ordinary API rates.
+    pub unpriced_service: bool,
+    /// Last completed root response's requested and reported service, when relevant.
+    pub last_service: Option<String>,
 }
 
 /// Bounded advertised rates retained across background polls. This contains no
@@ -116,6 +122,12 @@ impl PricingState {
         UsageSnapshot {
             cache_hit_percent,
             approximate_usd,
+            unpriced_service: ledger.requests.iter().any(|request| !base_service(request))
+                || ledger
+                    .latest_root_service
+                    .as_ref()
+                    .is_some_and(|request| !base_service(request)),
+            last_service: ledger.latest_root_service.as_ref().and_then(service_label),
         }
     }
 
@@ -162,6 +174,54 @@ fn price_eligible(ledger: &UsageLedger) -> bool {
     ledger.complete
         && !ledger.requests.is_empty()
         && hosted_api_key(&effective.provider, effective.endpoint.as_deref())
+        && ledger.requests.iter().all(base_service)
+}
+
+fn base_service(request: &UsageRequest) -> bool {
+    let tier = request.update.reported_service_tier.as_deref();
+    match native_service_provider(request) {
+        Some("openai") => tier == Some("default"),
+        Some("anthropic") => {
+            let speed = request.update.reported_speed.as_deref();
+            let requested = request
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.speed.is_some() || settings.wire_speed.is_some());
+            (speed == Some("standard") || (speed.is_none() && !requested))
+                && tier.is_none_or(|value| matches!(value, "default" | "standard"))
+        }
+        _ => true,
+    }
+}
+
+fn service_label(request: &UsageRequest) -> Option<String> {
+    let settings = request.settings.as_ref()?;
+    let provider = native_service_provider(request)?;
+    let reported = match provider {
+        "anthropic" => request.update.reported_speed.as_deref(),
+        "openai" => request.update.reported_service_tier.as_deref(),
+        _ => return None,
+    };
+    let actual = match (provider, reported) {
+        ("openai", Some("default")) | ("anthropic", Some("standard")) => "Standard",
+        ("openai", Some("fast" | "priority")) | ("anthropic", Some("fast")) => "Fast",
+        ("openai", Some("ultrafast")) => "Ultrafast",
+        (_, Some(other)) => other,
+        (_, None) => "unknown",
+    };
+    match settings.speed {
+        Some(SpeedMode::Fast) => Some(format!("Fast → {actual}")),
+        Some(SpeedMode::Ultrafast) => Some(format!("Ultrafast → {actual}")),
+        None if !matches!(reported, None | Some("default" | "standard")) => {
+            Some(format!("Off → {actual}"))
+        }
+        None => None,
+    }
+}
+
+fn native_service_provider(request: &UsageRequest) -> Option<&str> {
+    let settings = request.settings.as_ref()?;
+    (settings.endpoint_default == Some(true)).then_some(settings.provider.as_str())
 }
 
 fn hosted_api_key(provider: &str, endpoint: Option<&str>) -> bool {
