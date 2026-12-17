@@ -1,16 +1,18 @@
-//! Bounded HTTP MCP connections, resource-bound OAuth and generated REPL functions.
-//! Persisted configuration and runtime-only HTTP grants authorize tool access.
-//! No subprocesses, prompts, resources, sampling, elicitation or background
-//! server-initiated execution are supported.
+//! Bounded HTTP and supervised stdio MCP with generated REPL functions.
+//! Persisted HTTP configuration and runtime-only grants authorize tool access.
+//! Prompts, resources, sampling and elicitation are not supported.
 
 pub mod presets;
+mod stdio;
+
+pub use stdio::StdioGrant;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -63,10 +65,18 @@ pub struct HttpGrant {
     headers: HeaderMap,
 }
 
+/// Session-local authority, excluded from persisted settings. Installing a grant
+/// always creates a fresh identity, including when replacing identical values.
+#[derive(Clone, Debug)]
+pub enum RuntimeGrant {
+    Http(HttpGrant),
+    Stdio(StdioGrant),
+}
+
 /// Sanitized local/protocol errors. Remote response bodies never become diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
-    #[error("invalid MCP settings; use at most 16 named HTTPS or loopback HTTP servers")]
+    #[error("invalid MCP settings; use at most 16 named server grants")]
     Configuration,
     #[error("MCP server is missing or disabled")]
     Unavailable,
@@ -88,6 +98,14 @@ pub enum McpError {
     Limit,
     #[error("MCP network failed or timed out; an attempted tool call may have executed")]
     Network,
+    #[error("cannot launch MCP executable in its configured directory")]
+    Spawn,
+    #[error("MCP stdio connection closed; an attempted tool call may have executed")]
+    Stdio,
+    #[error("MCP pending request or process limit exhausted; request not sent")]
+    Pending,
+    #[error("MCP process cleanup unconfirmed; manager reuse is blocked")]
+    Cleanup,
     #[error("cannot listen for MCP sign-in cancellation")]
     Signal,
     #[error(transparent)]
@@ -163,6 +181,9 @@ struct Shared {
     pending: Semaphore,
     web_search: WebSearch,
     search_provider: RwLock<SearchProvider>,
+    stdio: stdio::Registry,
+    stopping: AtomicBool,
+    shutdown: tokio::sync::Mutex<()>,
 }
 
 struct Entry {
@@ -170,11 +191,13 @@ struct Entry {
     grant: Grant,
     state: RwLock<Connection>,
     connecting: tokio::sync::Mutex<()>,
+    revoked: CancellationToken,
 }
 
+#[derive(Clone)]
 enum Grant {
     Persisted(Server),
-    Runtime(HttpGrant),
+    Runtime(RuntimeGrant),
 }
 
 #[derive(Clone)]
@@ -189,9 +212,12 @@ enum Connection {
 }
 
 #[derive(Clone)]
-struct Transport {
-    version: String,
-    session: Option<String>,
+enum Transport {
+    Http {
+        version: String,
+        session: Option<String>,
+    },
+    Stdio(Arc<stdio::Client>),
 }
 
 struct McpCapabilities {
@@ -428,6 +454,9 @@ impl McpManager {
                 pending: Semaphore::new(4),
                 web_search: WebSearch::new(EXA_ENDPOINT)?,
                 search_provider: RwLock::new(SearchProvider::default()),
+                stdio: stdio::Registry::default(),
+                stopping: AtomicBool::new(false),
+                shutdown: tokio::sync::Mutex::new(()),
             }),
         })
     }
@@ -465,6 +494,9 @@ impl McpManager {
             .entries
             .write()
             .map_err(|_| McpError::Unavailable)?;
+        if self.shared.stopping.load(Ordering::Acquire) {
+            return Err(McpError::Unavailable);
+        }
         let mut next: BTreeMap<_, _> = entries
             .iter()
             .filter(|(_, entry)| matches!(entry.grant, Grant::Runtime(_)))
@@ -486,15 +518,24 @@ impl McpManager {
                         grant: Grant::Persisted(server),
                         state: RwLock::new(Connection::Disconnected),
                         connecting: tokio::sync::Mutex::new(()),
+                        revoked: CancellationToken::new(),
                     })
                 });
             next.insert(name, entry);
+        }
+        for (name, entry) in entries.iter() {
+            if next
+                .get(name)
+                .is_none_or(|next| next.identity != entry.identity)
+            {
+                entry.revoked.cancel();
+            }
         }
         *entries = next;
         Ok(())
     }
 
-    /// Atomically replace all runtime HTTP grants, leaving persisted grants intact.
+    /// Atomically replace all runtime grants with HTTP grants, leaving persisted grants intact.
     /// Every runtime entry starts disconnected with fresh authority, even when its
     /// endpoint and headers are unchanged. Old generated functions never regain
     /// access. An empty map revokes all runtime grants. Already-sent calls may finish.
@@ -504,6 +545,27 @@ impl McpManager {
     /// Reject invalid names, names shared with persisted grants, more than sixteen
     /// total grants, or unavailable registry locks. Failure changes nothing.
     pub fn configure_runtime(&self, grants: BTreeMap<String, HttpGrant>) -> Result<(), McpError> {
+        self.configure_runtime_grants(
+            grants
+                .into_iter()
+                .map(|(name, grant)| (name, RuntimeGrant::Http(grant)))
+                .collect(),
+        )
+    }
+
+    /// Replace all runtime HTTP/stdio grants atomically, preserving native grants.
+    /// Old functions are revoked even for identical replacements. Removed stdio
+    /// processes are signalled immediately and remain supervised until reaped.
+    /// Call `shutdown` to wait for all owned processes, including removed entries.
+    /// Already-sent calls can have effects; replacement never replays them.
+    ///
+    /// # Errors
+    /// Reject invalid names, collisions, more than sixteen combined grants, or a
+    /// manager undergoing shutdown. Failure changes neither authority nor processes.
+    pub fn configure_runtime_grants(
+        &self,
+        grants: BTreeMap<String, RuntimeGrant>,
+    ) -> Result<(), McpError> {
         if grants.len() > 16 || grants.keys().any(|name| !valid_server_name(name)) {
             return Err(McpError::Configuration);
         }
@@ -512,6 +574,9 @@ impl McpManager {
             .entries
             .write()
             .map_err(|_| McpError::Unavailable)?;
+        if self.shared.stopping.load(Ordering::Acquire) {
+            return Err(McpError::Unavailable);
+        }
         let mut next: BTreeMap<_, _> = entries
             .iter()
             .filter(|(_, entry)| matches!(entry.grant, Grant::Persisted(_)))
@@ -528,10 +593,72 @@ impl McpManager {
                     grant: Grant::Runtime(grant),
                     state: RwLock::new(Connection::Disconnected),
                     connecting: tokio::sync::Mutex::new(()),
+                    revoked: CancellationToken::new(),
                 }),
             );
         }
+        for entry in entries
+            .values()
+            .filter(|entry| matches!(entry.grant, Grant::Runtime(_)))
+        {
+            entry.revoked.cancel();
+        }
         *entries = next;
+        Ok(())
+    }
+
+    /// Close admission and signal every owned stdio process without waiting.
+    /// This neither proves termination nor cancels external effects of sent calls.
+    /// Follow with `shutdown` to confirm local settlement and reopen admission.
+    ///
+    /// # Errors
+    /// Report an unavailable registry lock.
+    pub fn request_shutdown(&self) -> Result<(), McpError> {
+        let entries = self
+            .shared
+            .entries
+            .write()
+            .map_err(|_| McpError::Unavailable)?;
+        self.shared.stopping.store(true, Ordering::Release);
+        for entry in entries.values() {
+            entry.revoked.cancel();
+            *entry.state.write().map_err(|_| McpError::Unavailable)? = Connection::Disconnected;
+        }
+        Ok(())
+    }
+
+    /// Disconnect all grants and wait at most two seconds for owned stdio processes
+    /// and pipe tasks, including failed setups and revoked grants. A successful
+    /// shutdown retains configuration with fresh identities; explicit `connect`
+    /// can reuse this manager. No request is replayed. HTTP calls already sent and
+    /// effects outside a subprocess group remain unknown even after success.
+    /// Dropping the last manager signals cleanup but cannot confirm it.
+    ///
+    /// # Errors
+    /// Return `Cleanup` if reaping/group disappearance cannot be confirmed. Admission
+    /// stays closed and ownership is retained; another `shutdown` may retry settlement.
+    pub async fn shutdown(&self) -> Result<(), McpError> {
+        let deadline = tokio::time::Instant::now() + stdio::CLEANUP;
+        let _shutdown = tokio::time::timeout_at(deadline, self.shared.shutdown.lock())
+            .await
+            .map_err(|_| McpError::Cleanup)?;
+        self.request_shutdown()?;
+        self.shared.stdio.shutdown(deadline).await?;
+        let mut entries = self
+            .shared
+            .entries
+            .write()
+            .map_err(|_| McpError::Unavailable)?;
+        for entry in entries.values_mut() {
+            *entry = Arc::new(Entry {
+                identity: self.shared.grants.fetch_add(1, Ordering::Relaxed),
+                grant: entry.grant.clone(),
+                state: RwLock::new(Connection::Disconnected),
+                connecting: tokio::sync::Mutex::new(()),
+                revoked: CancellationToken::new(),
+            });
+        }
+        self.shared.stopping.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -563,6 +690,12 @@ impl McpManager {
                 } else {
                     match &*state {
                         Connection::Disconnected => ("Not connected".into(), Vec::new()),
+                        Connection::Connected {
+                            transport: Transport::Stdio(client),
+                            ..
+                        } if !client.available() => {
+                            ("MCP stdio connection closed".into(), Vec::new())
+                        }
                         Connection::Connected { tools, .. } => {
                             (format!("Connected · {} tools", tools.len()), tools.clone())
                         }
@@ -598,25 +731,49 @@ impl McpManager {
         let mut connections = stream::iter(names)
             .map(|name| async move {
                 if let Err(error) = self.connect(&name).await {
+                    if matches!(error, McpError::Cleanup)
+                        || self.shared.stopping.load(Ordering::Acquire)
+                    {
+                        return Err(error);
+                    }
                     tracing::debug!(%error, "MCP connection unavailable");
                 }
+                Ok(())
             })
             .buffer_unordered(4);
-        while connections.next().await.is_some() {}
+        while let Some(result) = connections.next().await {
+            result?;
+        }
         Ok(())
     }
 
     /// Connect and atomically replace the complete catalogue, including paginated tools.
-    /// Modern stateless requests are probed first; only discovery may fall back to a
-    /// legacy initialize/session handshake. Tool calls are never automatically replayed.
+    /// HTTP probes modern stateless requests before legacy initialization. Stdio
+    /// always initializes a new supervised process, settling any previous one first.
+    /// Tool calls are never automatically replayed. Dropping setup stops its process.
     ///
     /// # Errors
     /// Report authentication, network, protocol or resource-limit failures.
     pub async fn connect(&self, name: &str) -> Result<(), McpError> {
         let entry = self.entry(name)?;
+        let _connecting = tokio::time::timeout(Duration::from_secs(30), entry.connecting.lock())
+            .await
+            .map_err(|_| McpError::Network)?;
+        if entry.revoked.is_cancelled() {
+            return Err(McpError::Unavailable);
+        }
+        if self
+            .shared
+            .stdio
+            .settle(name, entry.identity)
+            .await
+            .is_err()
+        {
+            self.request_shutdown()?;
+            return Err(McpError::Cleanup);
+        }
         let attempt = async {
-            let _connecting = entry.connecting.lock().await;
-            let transport = Transport {
+            let transport = Transport::Http {
                 version: MODERN.into(),
                 session: None,
             };
@@ -626,17 +783,42 @@ impl McpManager {
                     McpError::Http(400 | 404 | 405 | 406)
                     | McpError::Rpc(-32600 | -32601 | -32000 | -32002),
                 ) => {
-                    let transport = self.initialize(&entry).await?;
+                    let transport = self
+                        .initialize(
+                            &entry,
+                            Transport::Http {
+                                version: "2025-11-25".into(),
+                                session: None,
+                            },
+                        )
+                        .await?;
                     let tools = self.catalogue(&entry, &transport).await?;
                     Ok((tools, transport))
                 }
                 Err(error) => Err(error),
             }
         };
-        let result = tokio::time::timeout(Duration::from_secs(30), attempt)
-            .await
-            .map_err(|_| McpError::Network)
-            .and_then(|result| result);
+        let result = match &entry.grant {
+            Grant::Runtime(RuntimeGrant::Stdio(grant)) => {
+                self.connect_stdio(name, &entry, grant).await
+            }
+            _ => tokio::time::timeout(Duration::from_secs(30), attempt)
+                .await
+                .map_err(|_| McpError::Network)
+                .and_then(|result| result),
+        };
+        if matches!(result, Err(McpError::Cleanup)) {
+            self.request_shutdown()?;
+            return Err(McpError::Cleanup);
+        }
+        let _entries = self
+            .shared
+            .entries
+            .read()
+            .map_err(|_| McpError::Unavailable)?;
+        if entry.revoked.is_cancelled() {
+            return Err(McpError::Unavailable);
+        }
         *entry.state.write().map_err(|_| McpError::Unavailable)? = match &result {
             Ok((tools, transport)) => Connection::Connected {
                 tools: tools.clone(),
@@ -649,6 +831,45 @@ impl McpManager {
             Err(error) => Connection::Failed(error.to_string()),
         };
         result.map(|_| ())
+    }
+
+    async fn connect_stdio(
+        &self,
+        name: &str,
+        entry: &Entry,
+        grant: &StdioGrant,
+    ) -> Result<(Vec<Tool>, Transport), McpError> {
+        *entry.state.write().map_err(|_| McpError::Unavailable)? = Connection::Disconnected;
+        let client = {
+            // Serialize launch with revocation and shutdown's admission barrier.
+            let _entries = self
+                .shared
+                .entries
+                .read()
+                .map_err(|_| McpError::Unavailable)?;
+            if entry.revoked.is_cancelled() || self.shared.stopping.load(Ordering::Acquire) {
+                return Err(McpError::Unavailable);
+            }
+            self.shared
+                .stdio
+                .start(name, entry.identity, grant, entry.revoked.child_token())?
+        };
+        let mut stop = stdio::StopOnDrop(Some(client.clone()));
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let transport = self
+                .initialize(entry, Transport::Stdio(client.clone()))
+                .await?;
+            let tools = self.catalogue(entry, &transport).await?;
+            Ok((tools, transport))
+        })
+        .await
+        .map_err(|_| McpError::Stdio)
+        .and_then(|result| result);
+        if result.is_err() {
+            client.shutdown().await?;
+        }
+        stop.0.take();
+        result
     }
 
     /// Begin explicit browser authorization using this endpoint's challenge metadata.
@@ -668,10 +889,12 @@ impl McpManager {
 
     /// Delete only this server's saved OAuth credentials and disconnect its catalogue.
     /// Header grants only disconnect; environment and runtime values are unchanged.
+    /// Stdio grants also stop and settle the subprocess before returning.
     /// Revoke runtime authority with [`Self::configure_runtime`] instead.
     ///
     /// # Errors
-    /// Report unavailable grants or protected storage failure.
+    /// Report unavailable grants, protected storage failure or unconfirmed process
+    /// cleanup. Unconfirmed cleanup closes manager admission until `shutdown` succeeds.
     pub async fn logout(&self, name: &str) -> Result<(), McpError> {
         let entry = self
             .shared
@@ -684,7 +907,20 @@ impl McpManager {
         if let Some(server) = entry.grant.oauth_server() {
             self.oauth(server)?.logout().await?;
         }
-        *entry.state.write().map_err(|_| McpError::Unavailable)? = Connection::Disconnected;
+        let _connecting = entry.connecting.lock().await;
+        let previous = {
+            let mut state = entry.state.write().map_err(|_| McpError::Unavailable)?;
+            std::mem::replace(&mut *state, Connection::Disconnected)
+        };
+        if let Connection::Connected {
+            transport: Transport::Stdio(client),
+            ..
+        } = previous
+            && client.shutdown().await.is_err()
+        {
+            self.request_shutdown()?;
+            return Err(McpError::Cleanup);
+        }
         Ok(())
     }
 
@@ -702,7 +938,7 @@ impl McpManager {
             .read()
             .map_err(|_| McpError::Unavailable)?
             .get(name)
-            .filter(|entry| entry.grant.enabled())
+            .filter(|entry| entry.grant.enabled() && !entry.revoked.is_cancelled())
             .cloned()
             .ok_or(McpError::Unavailable)
     }
@@ -723,8 +959,10 @@ impl McpManager {
             .map_err(|_| McpError::Unavailable)?;
         let mut bindings = Vec::new();
         for (name, entry) in entries.iter().filter(|(_, entry)| entry.grant.enabled()) {
-            if let Connection::Connected { tools, .. } =
+            if let Connection::Connected { tools, transport } =
                 &*entry.state.read().map_err(|_| McpError::Unavailable)?
+                && !entry.revoked.is_cancelled()
+                && !matches!(transport, Transport::Stdio(client) if !client.available())
             {
                 bindings.extend(tools.iter().map(|tool| CapabilityBinding {
                     path: vec!["mcp".into(), name.clone(), tool.name.clone()],
@@ -792,6 +1030,12 @@ impl McpManager {
                 .get("isError")
                 .is_some_and(|value| !value.is_boolean())
         {
+            if let Transport::Stdio(client) = transport
+                && client.shutdown().await.is_err()
+            {
+                self.request_shutdown()?;
+                return Err(McpError::Cleanup);
+            }
             return Err(McpError::Protocol);
         }
         Ok(result)
@@ -846,11 +1090,11 @@ impl McpManager {
         Err(McpError::Limit)
     }
 
-    async fn initialize(&self, entry: &Entry) -> Result<Transport, McpError> {
-        let mut transport = Transport {
-            version: "2025-11-25".into(),
-            session: None,
-        };
+    async fn initialize(
+        &self,
+        entry: &Entry,
+        mut transport: Transport,
+    ) -> Result<Transport, McpError> {
         let (result, session) = self.request(entry, &transport, "initialize", json!({"protocolVersion":"2025-11-25", "clientInfo":{"name":"cocoa","version":env!("CARGO_PKG_VERSION")}, "capabilities":{}}), HeaderMap::new()).await?;
         let version = result["protocolVersion"]
             .as_str()
@@ -859,8 +1103,14 @@ impl McpManager {
         if !result["capabilities"].is_object() {
             return Err(McpError::Protocol);
         }
-        transport.version = version.into();
-        transport.session = session;
+        if let Transport::Http {
+            version: negotiated,
+            session: assigned,
+        } = &mut transport
+        {
+            *negotiated = version.into();
+            *assigned = session;
+        }
         self.request(
             entry,
             &transport,
@@ -880,19 +1130,31 @@ impl McpManager {
         mut params: Value,
         headers: HeaderMap,
     ) -> Result<(Value, Option<String>), McpError> {
-        let _permit = self
-            .shared
-            .pending
-            .acquire()
-            .await
-            .map_err(|_| McpError::Unavailable)?;
         let notification = method.starts_with("notifications/");
         let id = self.shared.requests.fetch_add(1, Ordering::Relaxed);
         let mut body = json!({"jsonrpc":"2.0","method":method,"params":params});
         if !notification {
             body["id"] = id.into();
         }
-        if transport.version == MODERN {
+        if let Transport::Stdio(client) = transport {
+            let _permit = self
+                .shared
+                .pending
+                .try_acquire()
+                .map_err(|_| McpError::Pending)?;
+            check_request(grant, method, &body)?;
+            return client.request(&body).await.map(|value| (value, None));
+        }
+        let Transport::Http { version, session } = transport else {
+            unreachable!()
+        };
+        let _permit = self
+            .shared
+            .pending
+            .acquire()
+            .await
+            .map_err(|_| McpError::Unavailable)?;
+        if version == MODERN {
             params = body["params"].take();
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":MODERN,"io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"cocoa","version":env!("CARGO_PKG_VERSION")}});
             body["params"] = params;
@@ -900,16 +1162,16 @@ impl McpManager {
         let mut request = self
             .shared
             .http
-            .post(grant.grant.url())
+            .post(grant.grant.url().ok_or(McpError::Unavailable)?)
             .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", &transport.version)
+            .header("MCP-Protocol-Version", version)
             .header("Mcp-Method", method)
             .headers(headers)
             .json(&body);
         if let Some(name) = body["params"]["name"].as_str() {
             request = request.header("Mcp-Name", header_value(name));
         }
-        if let Some(session) = &transport.session {
+        if let Some(session) = session {
             request = request.header("Mcp-Session-Id", session);
         }
         if let Some(server) = grant.grant.oauth_server() {
@@ -924,27 +1186,13 @@ impl McpManager {
                         request = request.header(name, credential_header(&value)?);
                     }
                 }
-                Grant::Runtime(server) => request = request.headers(server.headers.clone()),
-            }
-        }
-        {
-            let entries = self
-                .shared
-                .entries
-                .read()
-                .map_err(|_| McpError::Unavailable)?;
-            let entry = entries
-                .values()
-                .find(|entry| entry.identity == grant.identity && entry.grant.enabled())
-                .ok_or(McpError::Unavailable)?;
-            if method == "tools/call" {
-                let state = entry.state.read().map_err(|_| McpError::Unavailable)?;
-                if !matches!(&*state, Connection::Connected { tools, .. } if tools.iter().any(|tool| Some(tool.name.as_str()) == body["params"]["name"].as_str()))
-                {
-                    return Err(McpError::Unavailable);
+                Grant::Runtime(RuntimeGrant::Http(server)) => {
+                    request = request.headers(server.headers.clone())
                 }
+                Grant::Runtime(RuntimeGrant::Stdio(_)) => return Err(McpError::Unavailable),
             }
         }
+        check_request(grant, method, &body)?;
         let response = request.send().await.map_err(|_| McpError::Network)?;
         if response.status().as_u16() == 401 {
             if grant.grant.oauth_server().is_none() {
@@ -996,7 +1244,7 @@ impl McpManager {
 impl CapabilityHost for McpCapabilities {
     fn descriptions(&self) -> Vec<CapabilityDescription> {
         let mut descriptions = self.inner.descriptions();
-        let mut discovery = "Discover connected HTTP MCP tools with await cocoa.mcp_tools({server?,query?}). Returns {tools:[{server,name,callable,description,inputSchema,...}],truncated}. Call the exact generated function, e.g. await mcp.docs.search({query:'term'}); invalid identifiers use brackets. Names are preserved. Functions refresh between cells; retain ordinary variables. MCP tool results preserve content, structuredContent and isError. isError is a tool result, not a rejected Promise. Transport/auth failures reject and may have uncertain effects; never blindly retry mutations. Configure/authenticate servers through /mcp, not code.".to_owned();
+        let mut discovery = "Discover connected MCP tools with await cocoa.mcp_tools({server?,query?}). Returns {tools:[{server,name,callable,description,inputSchema,...}],truncated}. Call the exact generated function, e.g. await mcp.docs.search({query:'term'}); invalid identifiers use brackets. Names are preserved. Functions refresh between cells; retain ordinary variables. MCP tool results preserve content, structuredContent and isError. isError is a tool result, not a rejected Promise. Transport/auth failures reject and may have uncertain effects; never blindly retry mutations. Configure/authenticate native HTTP servers through /mcp, not code. Session-supplied servers are managed by the session owner.".to_owned();
         match self.manager.search_provider() {
             Ok(SearchProvider::Exa) => {
                 descriptions.extend(self.manager.shared.web_search.descriptions());
@@ -1103,6 +1351,8 @@ impl CapabilityHost for McpCapabilities {
             result = tokio::time::timeout_at(limits.deadline, self.manager.call(name, arguments)) => match result {
                 Err(_) => Err(CapabilityError::Deadline),
                 Ok(Ok(result)) => Ok(result),
+                Ok(Err(McpError::Pending)) => Err(CapabilityError::PendingLimit),
+                Ok(Err(McpError::Cleanup)) => Err(CapabilityError::Unsettled { message: McpError::Cleanup.to_string() }),
                 Ok(Err(error)) => Err(CapabilityError::Tool { code: "mcp_failed".into(), message: error.to_string(), effects: if matches!(error, McpError::Unavailable | McpError::Configuration | McpError::Credentials | McpError::HeaderAuth | McpError::OAuth(_)) { Effects::None } else { Effects::Unknown } }),
             }
         }
@@ -1233,10 +1483,11 @@ impl CapabilityHost for McpCapabilities {
 }
 
 impl Grant {
-    fn url(&self) -> &str {
+    fn url(&self) -> Option<&str> {
         match self {
-            Self::Persisted(server) => &server.url,
-            Self::Runtime(server) => &server.url,
+            Self::Persisted(server) => Some(&server.url),
+            Self::Runtime(RuntimeGrant::Http(server)) => Some(&server.url),
+            Self::Runtime(RuntimeGrant::Stdio(_)) => None,
         }
     }
 
@@ -1253,6 +1504,20 @@ impl Grant {
             _ => None,
         }
     }
+}
+
+fn check_request(entry: &Entry, method: &str, body: &Value) -> Result<(), McpError> {
+    if entry.revoked.is_cancelled() || !entry.grant.enabled() {
+        return Err(McpError::Unavailable);
+    }
+    if method == "tools/call" {
+        let state = entry.state.read().map_err(|_| McpError::Unavailable)?;
+        if !matches!(&*state, Connection::Connected { tools, .. } if tools.iter().any(|tool| Some(tool.name.as_str()) == body["params"]["name"].as_str()))
+        {
+            return Err(McpError::Unavailable);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn safe_url(url: &Url) -> bool {

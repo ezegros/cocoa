@@ -41,12 +41,30 @@ impl Session {
     ///
     /// # Errors
     /// Report invalid configuration, unavailable project paths, adapter setup or
-    /// history restoration failures. Later setup failures attempt both agent and
-    /// environment cleanup; cleanup errors take precedence over the setup error.
+    /// history restoration failures. Setup failures attempt agent, environment and
+    /// MCP cleanup; cleanup errors take precedence over the setup error.
     pub async fn new(
-        mut configuration: config::Configuration,
+        configuration: config::Configuration,
         attachment: SessionAttachment,
         mcp: Option<cocoa::mcp::McpManager>,
+    ) -> Result<Self, CommandError> {
+        let mcp = match mcp {
+            Some(mcp) => mcp,
+            None => config::mcp_manager()?,
+        };
+        let mut setup = McpSetup(Some(mcp.clone()));
+        let result = Self::build(configuration, attachment, mcp.clone()).await;
+        if result.is_err() {
+            mcp.shutdown().await?;
+        }
+        setup.0.take();
+        result
+    }
+
+    async fn build(
+        mut configuration: config::Configuration,
+        attachment: SessionAttachment,
+        mcp: cocoa::mcp::McpManager,
     ) -> Result<Self, CommandError> {
         let resumed = attachment.is_resumed();
         let working_directory = attachment.working_directory().await?;
@@ -78,10 +96,6 @@ impl Session {
         }
         let store = attachment
             .root_store_with_settings(configuration.store, configuration.effective_settings()?)?;
-        let mcp = match mcp {
-            Some(mcp) => mcp,
-            None => config::mcp_manager()?,
-        };
         mcp.configure(configuration.mcp_servers)?;
         mcp.set_search_provider(configuration.web_search)?;
         if !resumed {
@@ -237,7 +251,8 @@ impl Session {
             .map_err(CommandError::Agents)
     }
 
-    /// Attempt engine, child-agent and coding-environment cleanup in that order.
+    /// Signal MCP shutdown, then attempt engine, child-agent, coding-environment
+    /// and MCP cleanup in that order. The retained manager can be reused afterward.
     /// Earlier failures never skip later cleanup; environment cleanup is bounded
     /// by the configured shutdown timeout.
     ///
@@ -245,10 +260,12 @@ impl Session {
     /// Return the first cleanup error in that order, including an environment
     /// deadline expiry. An error does not confirm that all resources settled.
     pub async fn close(self) -> Result<(), CommandError> {
+        let mcp_signal = self.mcp.request_shutdown();
         let engine = self.engine.shutdown().await;
         let agents = self.agents.shutdown().await;
         let environment =
             tokio::time::timeout(self.shutdown_timeout, self.environment.close()).await;
+        let mcp = self.mcp.shutdown().await;
         engine.map_err(CommandError::Shutdown)?;
         agents.map_err(CommandError::AgentCleanup)?;
         match environment {
@@ -256,6 +273,21 @@ impl Session {
             Err(_) => Err(CommandError::CodingCleanup(CapabilityError::Unsettled {
                 message: "Coding environment cleanup did not settle before its deadline".into(),
             })),
+        }?;
+        mcp_signal?;
+        mcp?;
+        Ok(())
+    }
+}
+
+struct McpSetup(Option<cocoa::mcp::McpManager>);
+
+impl Drop for McpSetup {
+    fn drop(&mut self) {
+        if let Some(manager) = &self.0
+            && let Err(error) = manager.request_shutdown()
+        {
+            tracing::error!(%error, "MCP setup cleanup could not be signalled");
         }
     }
 }
@@ -295,6 +327,7 @@ impl CommandError {
             self,
             Self::AgentCleanup(_)
                 | Self::CodingCleanup(_)
+                | Self::Mcp(cocoa::mcp::McpError::Cleanup)
                 | Self::Shutdown(_)
                 | Self::Executor(cocoa_quickjs::QuickJsError::Initialization { .. })
                 | Self::Resume(cocoa_core::engine::ResumeError::Settlement { .. })

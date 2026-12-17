@@ -78,9 +78,23 @@ Rust callers can supply session-local endpoints and credentials through `cocoa::
 
 Create a new manager for each unrelated session. Clone a manager only when its owners should share credentials and revocations, such as a root and its child agents. Runtime grants add no credential CLI flags or persistent-secret format.
 
+### Runtime stdio grants and cleanup
+
+Rust session owners can combine `RuntimeGrant::Http(HttpGrant)` and `RuntimeGrant::Stdio(StdioGrant)` with `McpManager::configure_runtime_grants`. The HTTP-only `configure_runtime` API remains available and replaces the same runtime set. Both preserve native grants, reject cross-source collisions and enforce the combined sixteen-server cap atomically.
+
+`StdioGrant::new(executable, arguments, directory, environment)` requires absolute executable and working-directory paths. Cocoa executes that argument vector directly, without a shell or global directory change. The child receives separate stdin/stdout/stderr pipes. Its environment is only `PATH=/usr/bin:/bin`, `LANG=C.UTF-8`, and the explicit `BTreeMap<String, secrecy::SecretString>` overrides. Supply HOME or a different PATH explicitly if needed. Cocoa does not inherit provider credentials or another server's environment. Arguments, paths and environment values are omitted from grant debug output and launch errors. These grants cannot be serialized. Only run trusted executables; a working directory and cleared environment are not a sandbox, and a server can intentionally return its credentials as tool output.
+
+Stdio uses newline-delimited JSON-RPC with an initialization handshake, followed by the same bounded catalogue and generated REPL tools as HTTP. Frames are capped at 1 MiB including the newline, with four admitted requests per manager and four queued frames per connection. Excess stdio requests fail immediately rather than accumulating waiters. Setup has a thirty-second deadline; tool calls use the caller's deadline. Stderr is drained in 4 KiB chunks and discarded, never logged, persisted or returned to the model. Server pings receive a response; unsupported server requests receive `-32601`. Raw protocol errors and server error messages never become diagnostics.
+
+Cancellation or dropping an unfinished stdio call closes that connection and signals its process group. Other calls on that connection fail with unknown effects. No call is replayed or automatically reconnected. Replacing/removing a grant also signals its old process. Connecting a replacement waits for the previous same-name process to settle before launching. Up to sixteen live or retiring subprocess owners are retained per manager; churn cannot create an unbounded cleanup backlog.
+
+`request_shutdown` closes admission and signals all currently granted processes without waiting. `shutdown().await` also joins retired owners and confirms direct-child reaping, pipe closure and process-group disappearance within a shared two-second deadline. On success it retains grants with fresh identities, so the TUI can reuse the manager through an explicit `connect` or `connect_all`. Old generated functions remain revoked. An unconfirmed cleanup leaves admission closed and keeps supervision alive; a later `shutdown` can retry settlement. Dropping the final manager signals cleanup but cannot confirm it. Session construction failures and session closure perform explicit cleanup, including managers still referenced by native UI owners.
+
+Confirmed local cleanup does not prove that a server's network requests, escaped descendants or other external effects stopped. Cancellation/deadline errors and transport failures retain unknown effects. Never retry an ambiguous mutation merely because the transport closed. Session-wide reusable Stop is a separate API.
+
 ### Supported servers
 
-Cocoa supports HTTP MCP tools over HTTPS, or plain HTTP on a literal loopback IP. Both stateless and Streamable HTTP servers are supported. Stdio servers, MCP resources and prompts are not supported. Configure at most sixteen servers.
+Cocoa supports HTTP MCP tools over HTTPS, or plain HTTP on a literal loopback IP. Both stateless and Streamable HTTP servers are supported. Rust session owners can also supply runtime stdio servers on Linux and macOS; there is no stdio CLI or interactive configuration UI. MCP resources and prompts are not supported. Configure at most sixteen servers.
 
 The agent discovers and calls server tools through its [REPL](repl.md#mcp-tools).
 

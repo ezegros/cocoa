@@ -270,11 +270,25 @@ pub(crate) async fn run(
     }
     let mut display = None;
     let shutdown = {
+        let mcp_job = commands.mcp_job.take();
+        let manager = commands.mcp.clone();
         let shutdown = async {
-            match owned.take() {
+            if let Some((cancellation, job)) = mcp_job {
+                cancellation.cancel();
+                if job.await.is_err() {
+                    tracing::error!("MCP connection worker failed during terminal shutdown");
+                }
+            }
+            let session = match owned.take() {
                 Some(session) => session.close().await,
                 None => Ok(()),
-            }
+            };
+            let mcp = match &manager {
+                Some(manager) => manager.shutdown().await,
+                None => Ok(()),
+            };
+            session?;
+            mcp.map_err(crate::session::CommandError::Mcp)
         };
         tokio::pin!(shutdown);
         let mut tick = interval();
