@@ -25,6 +25,27 @@ Without a subcommand, Cocoa opens interactive chat. An optional prompt sends imm
 
 The theme names and execution settings are in [configuration](configuration.md). Thinking levels depend on the [provider](providers.md). An alias uses its selected choice's saved `effort`; `--thinking` cannot override an alias. Without an explicit model or alias, `default_alias` selects the startup alias.
 
+## Editor protocol
+
+```sh
+cocoa acp
+cocoa acp --alias medium --data-dir /absolute/path/to/session-data
+```
+
+`acp` serves stable ACP v1 as newline-delimited JSON-RPC on stdin/stdout on macOS and Linux. The editor owns the connection. There is no daemon or HTTP frontend. Stdout contains only protocol frames; sanitized connection diagnostics use stderr. `RUST_LOG` does not enable protocol or credential tracing. Initialization needs neither configuration nor credentials. Creating a session does require a configured model and available credentials; it returns an error instead of reading setup or login answers from stdin. Configure those separately with `cocoa`, `cocoa models` and `cocoa login`.
+
+The adapter implements `initialize`, `session/new`, `session/prompt`, `session/cancel` and `session/update`. Prompts accept text and resource links. Link metadata is escaped into model input without fetching the URI. Images, audio, embedded resources, legacy SSE MCP, additional directories and custom system prompts are rejected before execution. Stdio and HTTP MCP grants are session-local. The adapter does not request editor filesystem or terminal services, approvals, model controls, or session load/list/resume capabilities.
+
+Each session uses its requested absolute local directory and retains its engine between prompts. Concurrent prompts in one session are rejected, not queued. Final updates precede prompt completion. Stop covers the session's root, children, supervised commands and MCP owners, including work retained between prompts. Cancellation is confirmed only after settlement. An already committed success stays successful; uncertain cleanup faults the session and prevents reuse. After successful Stop, the next prompt explicitly reconnects MCP without replaying any call or restoring old generated functions.
+
+The connection admits four sessions, including sessions still opening or faulted. Input frames are limited to 256 KiB including the newline. Pending input is limited to 32 entries and 1 MiB; output reservations are limited to 256 entries and 4 MiB through physical write completion. Each engine's reliable event queue holds at most 256 entries and 1 MiB. These are separate from configured model and tool budgets. Malformed input, exhausted transport budgets or a two-second blocked write close the connection and signal cleanup rather than accumulating output or waiting indefinitely to send an error. A delivery failure prevents a successful partial answer.
+
+EOF, SIGINT, SIGTERM and broken stdout request consuming cleanup of every owned session. A handled termination exits successfully only when cleanup is confirmed; transport or cleanup failures exit with status 1. Native history remains available for inspection/export, but editor restoration and terminal/editor continuation are not supported.
+
+ACP launches one private cleanup helper for each supervised command or stdio MCP process, within the existing admission limits. The helper leads that process group and holds no credentials or command payload. Cocoa alone retains its owner pipe. If Cocoa dies, including from SIGKILL, pipe closure makes the helper kill its own group. Session-specific Stop still signals only that session's groups. Helpers require no installation or daemon and are not enabled for the terminal or library entry points.
+
+Forced termination cannot produce a final response, confirm history settlement or undo committed effects. Descendants that escape their group, remote effects, host failure and simultaneous forced death of the helpers remain outside this guarantee. Kernel operations that do not return can delay cleanup. See [editor verification](usage.md#use-cocoa-in-an-editor) for the tested platforms and editor.
+
 ## One-shot execution
 
 ```sh

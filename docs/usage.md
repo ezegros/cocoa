@@ -8,6 +8,36 @@ cocoa "Find where requests are authenticated and explain the flow"
 
 A positional prompt sends immediately and leaves chat open. Use `cocoa exec "INSTRUCTION"` to run once without a terminal, or `cocoa exec < instruction.txt` to read stdin. It prints a JSON execution outcome and exits after cleanup. Configure a model and credentials first; `exec` never opens setup or manual provider recovery. See the [one-shot CLI contract](cli.md#one-shot-execution) for signals, child cancellation, exports and exit statuses.
 
+## Use Cocoa in an editor
+
+Build or install a Cocoa version whose `cocoa acp --help` lists the editor protocol command. Run ordinary `cocoa` in a terminal to configure your provider and default model, then exit. Complete any `cocoa login PROVIDER` flow outside the editor. A GUI launch may not inherit your shell's environment; use saved credentials or arrange the required credential variables in the editor's launch environment. Never put credential values in project settings.
+
+In Zed's user settings, add a custom agent server with the absolute path to your Cocoa executable:
+
+```json
+{
+  "agent_servers": {
+    "Cocoa": {
+      "type": "custom",
+      "command": "/absolute/path/to/cocoa",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+Merge this entry with existing settings. To select a saved alias, use `"args": ["acp", "--alias", "medium"]` with your alias name. Open a trusted local project, run `agent: toggle new thread menu` from Zed's command palette, and choose Cocoa. The session starts in the project directory. See [editor MCP grants](customization.md#editor-mcp-grants) for tools supplied by the client.
+
+**Cocoa has your user's full filesystem, shell and network access, without approval prompts or confinement.** Save buffers before asking it to read or change files. Cocoa operates on files on disk, not unsaved editor contents, and may access paths outside the project. File and command activity appears in the conversation; diff and command previews can be truncated and are labeled as previews.
+
+Stop cancels all Cocoa-owned work for that session, including retained child commands. Wait for settlement before sending another prompt. Successful Stop allows reuse, though interrupted JavaScript state may reset. It does not undo saved edits, roll back remote MCP effects or stop descendants that deliberately escape supervision. A failed or uncertain Stop closes that session to further prompts; inspect files and external effects before retrying in a new session.
+
+Conversations use Cocoa's native history database and can be inspected/exported with `cocoa sessions`. This release does not restore editor conversations after reconnect, resume a terminal session in the editor, or continue an editor session in the terminal. It never replays old tools to restore a session. If Zed reopens an old conversation with "Loading or resuming sessions is not supported by this agent", start a new Cocoa thread from the new-thread menu instead of retrying that conversation.
+
+The subprocess contract is tested on Linux x86-64 and macOS ARM64, including abrupt Cocoa death during MCP setup and active work, retained root and child commands, and isolation from another session or Cocoa instance. Zed 1.26.2 on macOS ARM64 was exercised with a fake provider through two prompts, saved-file edits, child commands, Stop, reuse and ordinary quit with a retained command. The command and its cleanup helper disappeared after quit, and releasing its test barrier produced no later file write. Linux Zed, other editor versions, macOS Intel and live-provider editor flows have not been verified with this protection.
+
+**Use Stop when you need confirmed settlement before closing the editor.** Zed can kill Cocoa without a graceful shutdown. Cocoa's private process-group helpers then terminate supervised commands and stdio MCP processes, even though Cocoa cannot run its own cleanup handler. They cannot report a final result or finish history bookkeeping after Cocoa dies. This does not undo saved edits, stop escaped descendants or revoke remote effects, and it cannot survive the helpers being force-killed too. See the [cleanup contract](cli.md#editor-protocol).
+
 ## Choose a model
 
 Before the first prompt, open `/models` or press Ctrl+P. Choose an alias, browse a provider's models, or enter an exact `provider/model` ID. With no aliases configured, `/models` and Ctrl+P open the provider model browser directly. Select a configured alias directly with `/model NAME`, or launch with `cocoa --model NAME` or `cocoa --alias NAME`.

@@ -92,6 +92,16 @@ Cancellation or dropping an unfinished stdio call closes that connection and sig
 
 Confirmed local cleanup does not prove that a server's network requests, escaped descendants or other external effects stopped. Cancellation/deadline errors and transport failures retain unknown effects. Never retry an ambiguous mutation merely because the transport closed. Session-wide reusable Stop is a separate API.
 
+### Editor MCP grants
+
+`cocoa acp` accepts stdio and HTTP servers in the client's `session/new` request, alongside native configured servers. Names must be unique across both sources, with sixteen servers total. Legacy SSE transport is not supported. HTTP endpoint and header restrictions are the same as the runtime grants above.
+
+Stdio commands must name an absolute executable. Cocoa passes the argument vector directly, runs it in the session directory, and supplies only the baseline environment and that server's explicit variables. It never lends the server the ACP stdin/stdout pipes or inherits Cocoa's provider credentials. Provide explicit PATH or HOME values when the server needs them.
+
+Client credentials stay in memory for the live session. They are not saved into Cocoa configuration, native history, logs or another session's environment. The root and its children share that session's grants. A trusted server can still disclose its own secrets in tool output, so do not use an untrusted endpoint or executable.
+
+Stop retains grants but disconnects transports and revokes generated tool functions. Cocoa reconnects explicitly at the next prompt; old functions remain invalid and no interrupted call is replayed. Unknown remote effects are errors, not confirmation that a mutation stopped. A faulted session cannot be reused. Editor process termination must allow Cocoa to clean up; the [Zed SIGKILL limitation](usage.md#use-cocoa-in-an-editor) also applies to stdio servers.
+
 ### Supported servers
 
 Cocoa supports HTTP MCP tools over HTTPS, or plain HTTP on a literal loopback IP. Both stateless and Streamable HTTP servers are supported. Rust session owners can also supply runtime stdio servers on Linux and macOS; there is no stdio CLI or interactive configuration UI. MCP resources and prompts are not supported. Configure at most sixteen servers.

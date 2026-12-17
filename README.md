@@ -54,6 +54,8 @@ Press Enter to send, Ctrl+Enter for a new line, or Esc twice to stop a turn. If 
 
 For automation after configuring a model and credentials, use `cocoa exec "INSTRUCTION"` or pipe text to `cocoa exec`. It runs once without a terminal and prints a JSON outcome after cleanup. See [one-shot execution](docs/cli.md#one-shot-execution) for the contract. A successful exit means execution completed, not that the task was solved correctly.
 
+Editors can launch `cocoa acp` over stdio using stable ACP v1. See [editor setup](docs/usage.md#use-cocoa-in-an-editor) for Zed configuration, saved-file behavior and cleanup limits. Configure a model and credentials in the terminal first.
+
 **Cocoa can edit files and run shell commands with your user permissions, without approval prompts or a sandbox.** Use trusted projects and tools, and review its changes.
 
 ## Documentation
