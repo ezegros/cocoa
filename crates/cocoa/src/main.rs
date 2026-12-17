@@ -1,5 +1,6 @@
 //! Persistent terminal agent with matching local CLI and slash commands.
 
+mod acp;
 mod clipboard;
 mod dialog;
 mod exec;
@@ -32,6 +33,18 @@ fn command() -> Result<ExitCode, CommandError> {
     }
     let mut resume = None;
     let menu = match arguments.command {
+        Some(config::Command::Acp) => {
+            return acp::run(
+                config::Selection {
+                    alias: arguments.alias,
+                    model: arguments.model,
+                    thinking: arguments.thinking.and_then(|choice| choice.0),
+                    choice: None,
+                },
+                arguments.data_dir,
+            )
+            .map_err(CommandError::Acp);
+        }
         Some(config::Command::Update(options)) => {
             let updater = cocoa::update::Updater::current()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -222,6 +235,8 @@ enum CommandError {
     Runtime(#[source] std::io::Error),
     #[error("cannot write execution outcome")]
     ExecOutput(#[source] std::io::Error),
+    #[error("ACP connection failed")]
+    Acp(#[source] std::io::Error),
     #[error("terminal session failed: {0}")]
     Terminal(#[source] tui::TuiError),
 }

@@ -3,6 +3,7 @@ resolver = "3"
 members = ["crates/cocoa-core", "crates/cocoa-llm", "crates/cocoa-oauth", "crates/cocoa-quickjs", "crates/cocoa-tools", "crates/cocoa"]
 
 [workspace.dependencies]
+agent-client-protocol = { version = "=5.5.1", default-features = false }
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 async-trait = "0.1.92"
 base64 = "0.23.1"
@@ -11,6 +12,7 @@ crossterm = { version = "0.29.0", default-features = false }
 diffy = "0.5.2"
 eventsource-stream = "0.2.3"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false }
 httpdate = "1.0.3"
 ignore = "0.4.34"

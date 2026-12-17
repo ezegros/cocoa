@@ -421,6 +421,8 @@ pub struct Arguments {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Serve stable ACP v1 on stdio for editors in trusted local workspaces.
+    Acp,
     /// Update Cocoa, check availability or pin an exact release.
     Update(crate::update::Arguments),
     /// Run one instruction without a terminal and print a JSON outcome.
