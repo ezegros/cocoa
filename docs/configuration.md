@@ -21,7 +21,7 @@ Replace the model ID with one available to you. Hosted providers require [authen
 
 ## Model aliases
 
-An alias names a nonempty list of model choices. Each entry requires `provider` and `model`, and can set `effort`, `priority`, `fallback_only` and `context_tokens`. `priority` is an unsigned 8-bit integer constrained to `0` through `99`, with a default of `0`. `fallback_only` is a boolean with a default of `false`. `context_tokens` overrides discovered context-window metadata; see [compaction](#compaction).
+An alias names a nonempty list of model choices. Each entry requires `provider` and `model`, and can set `effort`, `speed`, `priority`, `fallback_only` and `context_tokens`. `priority` is an unsigned 8-bit integer constrained to `0` through `99`, with a default of `0`. `fallback_only` is a boolean with a default of `false`. `context_tokens` overrides discovered context-window metadata; see [compaction](#compaction).
 
 ```json
 {
@@ -48,7 +48,9 @@ Alias names use 1 through 64 ASCII letters, digits, underscores or hyphens. Ther
 
 Omit `effort` to use the provider default. Supported values depend on the [provider and model](providers.md#thinking-and-model-restrictions).
 
-`default_alias` must name a configured alias. `--alias NAME` or `--model NAME` overrides it for one launch; the two flags cannot be combined. Without either flag or a configured default, Cocoa restores the last model or alias selected interactively, including its thinking level and alias choice. This selection is saved separately in `~/.config/cocoa/selection.json` and never changes `default_alias`. If no usable selection remains, Cocoa opens the model picker, or provider setup when no providers are configured.
+Set `speed` to `"fast"` or `"ultrafast"` on a [supported choice](providers.md#inference-speed), or omit it to leave service selection to the provider. Use the alias editor to change future defaults. A speed change in an active alias-backed session persists with that session and does not edit the alias. An unqualified child inherits the active caller's speed. A child that names an alias uses that alias's saved speed instead.
+
+`default_alias` must name a configured alias. `--alias NAME` or `--model NAME` overrides it for one launch; the two flags cannot be combined. Without either flag or a configured default, Cocoa restores the last model or alias selected interactively, including thinking, direct-model speed and alias choice. This selection is saved separately in `~/.config/cocoa/selection.json` and never changes `default_alias`. If no usable selection remains, Cocoa opens the model picker, or provider setup when no providers are configured.
 
 `/model NAME` selects an alias before the conversation starts. `/models` offers aliases and discovered provider models. Direct `provider/model` selection remains available without defining an alias.
 
@@ -61,6 +63,8 @@ Before the first prompt, Ctrl+T cycles regular choices within the current alias,
 Fallback is limited to startup, before any successful model response. Cocoa tries the selected regular choice, then only choices with `fallback_only: true`, in ascending priority order with ties keeping their list order. It does so when credentials or provider setup fail, or when the provider explicitly rejects the initial request with an HTTP error. Other regular choices are available through the alias picker or Ctrl+T, not automatic fallback.
 
 Cocoa does not automatically replay a request after partial or uncertain output, a transport interruption or an ambiguous timeout. Once the conversation starts, the model stays fixed; later errors do not switch models. Use `/new` to choose a different model for a fresh conversation.
+
+Each fallback choice uses its own saved speed. There is no implicit retry with acceleration off.
 
 ## Credentials
 
@@ -154,7 +158,7 @@ These defaults allow 64 MiB requests and a separate byte-pressure trigger at 48 
 
 Require `0 < target_bytes < trigger_bytes < request_bytes` and a positive `summary_input_bytes`. Neither `request_bytes` nor `summary_input_bytes` may exceed 256 MiB. A higher configured byte limit never overrides the transport cap or token budget.
 
-Summaries use the selected model and thinking settings, with tools disabled. ChatGPT summaries omit the unsupported output-token limit; the output-byte limit and 60-second deadline still apply. If compaction fails, Cocoa continues unchanged only when both token and byte budgets still fit. Otherwise it stops, retains the conversation and restarts the JavaScript runtime. Existing effects remain, so read current state again before mutating. The next prompt retries compaction if needed.
+Summaries use the selected model, thinking and speed, with tools disabled. Accelerated compaction can also incur premium charges. ChatGPT summaries omit the unsupported output-token limit; the output-byte limit and 60-second deadline still apply. If compaction fails, Cocoa continues unchanged only when both token and byte budgets still fit. Otherwise it stops, retains the conversation and restarts the JavaScript runtime. Existing effects remain, so read current state again before mutating. The next prompt retries compaction if needed.
 
 ## File locations
 

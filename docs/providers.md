@@ -73,3 +73,12 @@ Omit `effort` in an alias choice to use the provider default. The `/models` alia
 - Anthropic supports thinking levels for selected adaptive-thinking models, not older token-budget settings.
 
 API support does not authorize another product's subscription credentials. Cocoa has no Claude.ai, Copilot, Gemini CLI, Antigravity or Grok subscription login. Anthropic API keys remain separate from [Claude plan credentials](https://code.claude.com/docs/en/legal-and-compliance), and Meta API keys remain separate from [Muse Code subscriptions](https://dev.meta.ai/docs/muse-code/subscriptions).
+
+## Inference speed
+
+Acceleration is separate from model and effort. Cocoa offers the following modes on native API endpoints only:
+
+- OpenAI [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode) and [Fast](https://developers.openai.com/api/docs/guides/fast-mode): `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, and `gpt-6.1-sol`. Fast alone: `gpt-6.3-astra`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.2`, `gpt-5.1`, `gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, and `gpt-4o-mini`. Cocoa sends `service_tier` over the Responses API and records the reported tier separately.
+- Anthropic [Fast](https://platform.claude.com/docs/en/build-with-claude/fast-mode): `claude-fable-5-2`, `claude-mythos-5-2`, `claude-opus-5-5`, and `claude-opus-5`. Cocoa sends `speed: "fast"` and records `usage.speed`. Opus 5 uses the Fast beta header. The other three use the stable Messages API version `2026-10-21` for Fast requests.
+
+Provider support does not establish that your account or region is eligible. Cocoa shows provider rejections, keeps successful responses served at a different speed, and does not automatically resend at a slower speed. ChatGPT plan usage, custom endpoints, and other providers do not offer these switches. Off leaves service selection to the provider; for OpenAI that can inherit a premium project default.

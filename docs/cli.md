@@ -16,6 +16,7 @@ Without a subcommand, Cocoa opens interactive chat. An optional prompt sends imm
 | `-w, --worktree NAME` | Create a branch and isolated worktree for a fresh interactive session; name required |
 | `-m, --model MODEL` | Configured alias or direct `provider/model` |
 | `--thinking LEVEL` | Thinking for a direct `--model` selection; `default` omits it |
+| `--speed fast\|ultrafast` | Optional premium speed for a [supported direct model](providers.md#inference-speed); omit to leave service to the provider |
 | `-a, --alias ALIAS` | Select a configured alias; conflicts with `--model` |
 | `--data-dir DIRECTORY` | Session storage directory; also accepted by subcommands |
 | `--theme THEME` | Override the palette for this launch |

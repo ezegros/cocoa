@@ -18,6 +18,8 @@ Ctrl+T cycles the regular model choices within the current alias before the conv
 
 In the separate provider model browser, use ↑/↓ to highlight a model and ←/→ to change its thinking effort on the scale at the bottom. Enter selects both; Esc cancels. The scale uses the model's reported levels when available, otherwise the provider's levels with an unverified-support notice. `default` leaves effort to the provider. These changes apply only to the session, not the saved alias. To change an alias choice's saved effort, use the alias editor.
 
+On [supported models](providers.md#inference-speed), Tab cycles speed independently of effort in the model browser and alias editor. Between turns, use `/speed` to change speed without changing the model, effort or history. Resume restores the session's selection. Off omits the speed request rather than forcing Standard. Premium rates may apply, and account access is not checked in the picker.
+
 An alias can try choices marked `fallback_only: true` at startup if credentials or provider setup fail, or if the provider explicitly rejects the initial request with an HTTP error before any successful response. Fallbacks follow ascending priority order, with ties keeping their list order. Cocoa does not automatically replay partial or uncertain output. A session keeps its model fixed after it starts, even on failure. Use `/new` for a fresh conversation before choosing another model. Selecting a model does not change your saved default. See [model aliases and startup fallback](configuration.md#model-aliases).
 
 ## Compose a message
@@ -68,6 +70,8 @@ A rejected tool call is feedback for the model to correct, not an agent failure.
 ## Read and copy results
 
 The `C` percentage in the composer border is the latest root-agent request's cached-input percentage, not the session average. An unknown cache count is hidden. When available, the approximate dollar amount covers the session's recorded requests, including child agents and compaction.
+
+The composer shows requested and reported service separately when they matter, for example `Ultrafast → Fast`. If you requested acceleration and the provider did not report its service, Cocoa shows `unknown`. A native OpenAI request with no reported tier cannot be priced as Standard, even when acceleration is off. If Cocoa cannot price any request using known rates, it hides the whole dollar estimate. Token and cache accounting remain available.
 
 Scroll with the mouse wheel or PageUp/PageDown. Click an activity header to expand its details; click it again to collapse them. Opening details keeps the header in place. Tab moves into activity navigation; arrows select or expand rows, Enter or Space toggles them, and Esc returns to the draft.
 

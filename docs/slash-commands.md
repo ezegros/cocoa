@@ -6,7 +6,8 @@ Type `/` in chat to browse commands. Enter completes a partial command; Enter on
 | --- | --- |
 | `/models [NAME or provider/model] [LEVEL]` | Pick an alias or discovered model, or select one directly; a thinking override requires a direct model |
 | `/model [NAME or provider/model] [LEVEL]` | Select an alias by name or a direct model, or open the model picker |
-| `/aliases` | Edit alias model lists, effort, priorities, per-model fallback-only toggles and the saved default |
+| `/speed` | Change or clear inference speed between turns on a [supported active model](providers.md#inference-speed) |
+| `/aliases` | Edit alias model lists, effort, speed, priorities, per-model fallback-only toggles and the saved default |
 | `/login [PROVIDER]` | Choose a provider and save a hidden API key, or sign in to ChatGPT |
 | `/logout [PROVIDER]` | Remove a saved key, or open ChatGPT account sign-out |
 | `/usage` | Open ChatGPT Manage usage in the browser |
