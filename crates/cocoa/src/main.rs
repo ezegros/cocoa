@@ -15,6 +15,14 @@ use session::run_description;
 use std::{io::IsTerminal, process::ExitCode};
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(cocoa_tools::process_guard::ARGUMENT))
+    {
+        return match cocoa_tools::process_guard::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     match command() {
         Ok(code) => code,
         Err(error) => {

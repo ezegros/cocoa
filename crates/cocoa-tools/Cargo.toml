@@ -18,13 +18,12 @@ serde_json.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "fs", "process", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "fs", "process", "io-util", "signal"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 unicode-normalization.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-process-wrap = { workspace = true, features = ["tokio1", "process-group"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [lints]

@@ -14,12 +14,14 @@ use std::{
 
 use cocoa_core::capability::{ActivityOutput, CapabilityError, CapabilityObserver, Effects};
 use cocoa_core::engine::ActivityStatus;
-use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessGroup};
-use rustix::process::{Pid, WaitId, WaitIdOptions, test_kill_process_group, waitid};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
     sync::OwnedSemaphorePermit,
 };
 use tokio_util::sync::CancellationToken;
@@ -27,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     AgentScope, CodingContext, RunArguments,
     local::{Inner, io_error},
+    process_guard::ProcessGuard,
     tool,
 };
 
@@ -51,8 +54,10 @@ struct CommandState {
 pub(crate) struct AcceptedCommand {
     pub reference: String,
     pub entry: Arc<CommandEntry>,
-    child: Box<dyn ChildWrapper>,
+    child: Child,
+    process: Pid,
     process_group: Pid,
+    guard: Option<ProcessGuard>,
     stdout_file: tokio::fs::File,
     stderr_file: tokio::fs::File,
     arguments: RunArguments,
@@ -130,25 +135,31 @@ pub(crate) async fn accept(
             }
         }
     }
-    let mut command = CommandWrap::with_new(&inner.configuration.shell, |command| {
-        command
-            .args([
-                "--noprofile",
-                "--norc",
-                "-o",
-                "pipefail",
-                "-c",
-                &arguments.command,
-            ])
-            .current_dir(working_directory)
-            .env_clear()
-            .envs(environment)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-    });
-    command.wrap(ProcessGroup::leader());
+    let guard = ProcessGuard::start()
+        .await
+        .map_err(|error| io_error(error, Effects::None))?;
+    let mut command = Command::new(&inner.configuration.shell);
+    command
+        .args([
+            "--noprofile",
+            "--norc",
+            "-o",
+            "pipefail",
+            "-c",
+            &arguments.command,
+        ])
+        .current_dir(working_directory)
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(
+            guard
+                .as_ref()
+                .map_or(0, |guard| guard.group().as_raw_nonzero().get()),
+        )
+        .kill_on_drop(true);
     context.check()?;
     if stop.is_cancelled() {
         return Err(CapabilityError::Cancelled);
@@ -160,7 +171,7 @@ pub(crate) async fn accept(
             Effects::None,
         )
     })?;
-    let process_group = child
+    let process = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .and_then(Pid::from_raw)
@@ -190,7 +201,9 @@ pub(crate) async fn accept(
         reference,
         entry,
         child,
-        process_group,
+        process,
+        process_group: guard.as_ref().map_or(process, ProcessGuard::group),
+        guard,
         stdout_file,
         stderr_file,
         arguments,
@@ -396,9 +409,9 @@ impl AcceptedCommand {
     }
 
     async fn supervise(&mut self) -> Result<ExitStatus, CapabilityError> {
-        let stdout = self.child.stdout().take();
-        let stderr = self.child.stderr().take();
-        let stdin = self.child.stdin().take();
+        let stdout = self.child.stdout.take();
+        let stderr = self.child.stderr.take();
+        let stdin = self.child.stdin.take();
         let mut status = None;
         let mut cleanup_attempted = false;
         let result = async {
@@ -434,21 +447,21 @@ impl AcceptedCommand {
                     () = self.stop.cancelled() => {
                         if status.is_none() {
                             cleanup_attempted = true;
-                            status = Some(cleanup(self.child.as_mut(), self.process_group).await?);
+                            status = Some(cleanup(&mut self.child, self.process_group, self.guard.as_mut()).await?);
                         }
                         return Ok(());
                     }
                     () = self.inner.shutdown.cancelled() => {
                         if status.is_none() {
                             cleanup_attempted = true;
-                            status = Some(cleanup(self.child.as_mut(), self.process_group).await?);
+                            status = Some(cleanup(&mut self.child, self.process_group, self.guard.as_mut()).await?);
                         }
                         return Ok(());
                     }
                     () = self.entry.cancellation.cancelled() => {
                         if status.is_none() {
                             cleanup_attempted = true;
-                            status = Some(cleanup(self.child.as_mut(), self.process_group).await?);
+                            status = Some(cleanup(&mut self.child, self.process_group, self.guard.as_mut()).await?);
                         }
                         return Ok(());
                     }
@@ -472,10 +485,15 @@ impl AcceptedCommand {
                     }
                     result = &mut send_input, if !input_sent => { result?; input_sent = true; }
                     _ = interval.tick(), if status.is_none() => {
-                        match waitid(WaitId::Pid(self.process_group), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG) {
+                        if let Some(guard) = &self.guard
+                            && guard.exited().map_err(|error| io_error(error, Effects::Unknown))?
+                        {
+                            return Err(tool("backend", "Process cleanup owner exited", Effects::Unknown));
+                        }
+                        match waitid(WaitId::Pid(self.process), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG) {
                             Ok(Some(_)) => {
                                 cleanup_attempted = true;
-                                status = Some(cleanup(self.child.as_mut(), self.process_group).await?);
+                                status = Some(cleanup(&mut self.child, self.process_group, self.guard.as_mut()).await?);
                             }
                             Ok(None) => {}
                             Err(error) => return Err(io_error(error.into(), Effects::Unknown)),
@@ -486,7 +504,7 @@ impl AcceptedCommand {
         }.await;
         if let Err(error) = result {
             if !cleanup_attempted {
-                cleanup(self.child.as_mut(), self.process_group).await?;
+                cleanup(&mut self.child, self.process_group, self.guard.as_mut()).await?;
             }
             return Err(error);
         }
@@ -686,10 +704,11 @@ fn timeout_error(stdout: &[u8], stderr: &[u8], context: &CodingContext) -> Capab
 }
 
 async fn cleanup(
-    child: &mut dyn ChildWrapper,
+    child: &mut Child,
     process_group: Pid,
+    guard: Option<&mut ProcessGuard>,
 ) -> Result<ExitStatus, CapabilityError> {
-    terminate_and_reap(child, process_group)
+    terminate_and_reap(child, process_group, guard)
         .await
         .map_err(|error| CapabilityError::Unsettled {
             message: error.to_string(),
@@ -697,19 +716,20 @@ async fn cleanup(
 }
 
 async fn terminate_and_reap(
-    child: &mut dyn ChildWrapper,
+    child: &mut Child,
     process_group: Pid,
+    guard: Option<&mut ProcessGuard>,
 ) -> Result<ExitStatus, CapabilityError> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     // WNOWAIT pins the leader's ID until this last destructive group signal.
-    let group = child.start_kill();
+    let group = kill_process_group(process_group, Signal::KILL).map_err(io::Error::from);
     let root = if group.is_err() {
-        child.inner_mut().start_kill()
+        child.start_kill()
     } else {
         Ok(())
     };
     // A group wait could reap unrelated direct children that joined this group.
-    let waited = tokio::time::timeout_at(deadline, child.inner_mut().wait())
+    let waited = tokio::time::timeout_at(deadline, child.wait())
         .await
         .map_err(|_| {
             tool(
@@ -720,6 +740,18 @@ async fn terminate_and_reap(
         })?;
     root.map_err(|error| io_error(error, Effects::Unknown))?;
     let status = waited.map_err(|error| io_error(error, Effects::Unknown))?;
+    if let Some(guard) = guard {
+        tokio::time::timeout_at(deadline, guard.reap())
+            .await
+            .map_err(|_| {
+                tool(
+                    "backend",
+                    "Process guard reaping deadline reached",
+                    Effects::Unknown,
+                )
+            })?
+            .map_err(|error| io_error(error, Effects::Unknown))?;
+    }
     if let Err(error) = &group
         && error.raw_os_error() != Some(rustix::io::Errno::SRCH.raw_os_error())
         && !(cfg!(target_os = "macos")

@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use cocoa_tools::process_guard::ProcessGuard;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
 };
@@ -16,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout, Command},
     sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::Instant,
@@ -132,6 +133,7 @@ enum Failure {
     Closed,
     Protocol,
     Limit,
+    Spawn,
 }
 
 /// Dropping an unfinished exchange stops this connection, including concurrent
@@ -191,25 +193,6 @@ impl Registry {
         if owners.len() >= 16 {
             return Err(McpError::Pending);
         }
-        let mut command = Command::new(&grant.executable);
-        command
-            .args(&grant.arguments)
-            .current_dir(&grant.directory)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
-            .envs(
-                grant
-                    .environment
-                    .iter()
-                    .map(|(name, value)| (name, value.expose_secret())),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        let child = command.spawn().map_err(|_| McpError::Spawn)?;
         let (outgoing, receiver) = mpsc::channel(PENDING);
         let (settled, settlement) = watch::channel(false);
         let client = Arc::new(Client {
@@ -220,7 +203,7 @@ impl Registry {
             cancellation,
             settled: settlement,
         });
-        let task = tokio::spawn(supervise(child, client.clone(), receiver, settled));
+        let task = tokio::spawn(supervise(grant.clone(), client.clone(), receiver, settled));
         owners.push(Owner {
             name: name.into(),
             identity,
@@ -332,17 +315,69 @@ impl Client {
         match self.failure.lock().ok().and_then(|failure| *failure) {
             Some(Failure::Protocol) => McpError::Protocol,
             Some(Failure::Limit) => McpError::Limit,
+            Some(Failure::Spawn) => McpError::Spawn,
             _ => McpError::Stdio,
         }
     }
 }
 
 async fn supervise(
-    mut child: Child,
+    grant: StdioGrant,
     client: Arc<Client>,
     receiver: mpsc::Receiver<Outbound>,
     settled: watch::Sender<bool>,
 ) -> Result<(), McpError> {
+    // Guard startup belongs to the registered owner, including shutdown races.
+    let mut guard = match ProcessGuard::start().await {
+        Ok(guard) => guard,
+        Err(_) => {
+            client.cancellation.cancel();
+            return Err(McpError::Cleanup);
+        }
+    };
+    let child = if client.cancellation.is_cancelled() {
+        Err(io::Error::other("connection cancelled before spawn"))
+    } else {
+        Command::new(&grant.executable)
+            .args(&grant.arguments)
+            .current_dir(&grant.directory)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .envs(
+                grant
+                    .environment
+                    .iter()
+                    .map(|(name, value)| (name, value.expose_secret())),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(
+                guard
+                    .as_ref()
+                    .map_or(0, |guard| guard.group().as_raw_nonzero().get()),
+            )
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let mut child = match child {
+        Ok(child) => child,
+        Err(_) => {
+            if !client.cancellation.is_cancelled()
+                && let Ok(mut failure) = client.failure.lock()
+            {
+                *failure = Some(Failure::Spawn);
+            }
+            client.cancellation.cancel();
+            if let Some(guard) = &mut guard {
+                kill_process_group(guard.group(), Signal::KILL).map_err(|_| McpError::Cleanup)?;
+                guard.reap().await.map_err(|_| McpError::Cleanup)?;
+            }
+            settled.send_replace(true);
+            return Ok(());
+        }
+    };
     let process = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
@@ -369,6 +404,11 @@ async fn supervise(
                 result = &mut write => return result,
                 result = &mut discard, if stderr_open => { result?; stderr_open = false; }
                 _ = tick.tick() => {
+                    if let Some(guard) = &guard
+                        && guard.exited().map_err(|_| Failure::Closed)?
+                    {
+                        return Err(Failure::Closed);
+                    }
                     let process = process.ok_or(Failure::Closed)?;
                     if waitid(WaitId::Pid(process), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG)
                         .map_err(|_| Failure::Closed)?.is_some()
@@ -387,8 +427,9 @@ async fn supervise(
         pending.clear();
     }
     // WNOWAIT keeps the leader ID reserved until this final destructive signal.
-    let group = process.ok_or(McpError::Cleanup).and_then(|process| {
-        match kill_process_group(process, Signal::KILL) {
+    let group_id = guard.as_ref().map(ProcessGuard::group).or(process);
+    let group = group_id.ok_or(McpError::Cleanup).and_then(|group| {
+        match kill_process_group(group, Signal::KILL) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(rustix::io::Errno::PERM) if cfg!(target_os = "macos") => Ok(()),
             Err(_) => Err(McpError::Cleanup),
@@ -396,9 +437,12 @@ async fn supervise(
     });
     let root = child.start_kill();
     child.wait().await.map_err(|_| McpError::Cleanup)?;
+    if let Some(guard) = &mut guard {
+        guard.reap().await.map_err(|_| McpError::Cleanup)?;
+    }
     root.map_err(|_| McpError::Cleanup)?;
     group?;
-    let process = process.ok_or(McpError::Cleanup)?;
+    let process = group_id.ok_or(McpError::Cleanup)?;
     // Never repeat the signal after reaping: the ID could have been reused.
     loop {
         match test_kill_process_group(process) {

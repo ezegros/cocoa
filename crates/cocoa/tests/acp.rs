@@ -119,6 +119,20 @@ async fn stop_rejects_overlap_settles_root_and_child_and_allows_reuse() -> TestR
     let mut client = Client::new(home.path())?;
     client.initialize().await?;
     let session = client.new_session(2, home.path()).await?;
+    let other = client.new_session(6, home.path()).await?;
+    client.prompt(
+        7,
+        &other,
+        &format!(
+            "var otherCommand=await cocoa.run({});",
+            json!({"command":blocked("other")})
+        ),
+    )?;
+    assert_eq!(
+        client.response(7).await?["result"]["stopReason"],
+        "end_turn"
+    );
+    wait_file(&home.path().join("other.ready")).await?;
     let child = prompt(&format!(
         "var command=await cocoa.run({}); await cocoa.wait(command);",
         json!({"command":blocked("child")})
@@ -137,6 +151,16 @@ async fn stop_rejects_overlap_settles_root_and_child_and_allows_reuse() -> TestR
     for name in ["root", "child"] {
         assert_stopped(home.path(), name)?;
     }
+    fs::write(home.path().join("other.release"), "go")?;
+    client.prompt(8, &other, "print(await cocoa.wait(otherCommand));")?;
+    assert_eq!(
+        client.response(8).await?["result"]["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("other.effect"))?,
+        "effect"
+    );
     client.prompt(5, &session, "print('reused-after-stop')")?;
     let before = client.frames.len();
     assert_eq!(
@@ -393,7 +417,10 @@ async fn unconfirmed_stop_errors_and_permanently_rejects_session_reuse() -> Test
         ),
     )?;
     wait_file(&home.path().join("unsettled.ready")).await?;
-    let group: i32 = fs::read_to_string(home.path().join("unsettled.ready"))?.parse()?;
+    let process: i32 = fs::read_to_string(home.path().join("unsettled.ready"))?.parse()?;
+    let group = rustix::process::getpgid(rustix::process::Pid::from_raw(process))?
+        .as_raw_nonzero()
+        .get();
     // Only this test can reap this group member. Its zombie keeps group settlement
     // unconfirmed until after the adapter must report its deadline failure.
     let mut held =
@@ -724,6 +751,146 @@ async fn runtime_mcp_grants_are_isolated_ephemeral_and_reconnect_only_for_new_tu
     Ok(())
 }
 
+#[tokio::test]
+async fn owner_kill_settles_root_finished_child_and_mcp_without_touching_other_instances()
+-> TestResult {
+    use rustix::process::{
+        Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process,
+    };
+    let server = provider().await;
+    let control_home = configured(&server)?;
+    let mut control = Client::new(control_home.path())?;
+    control.initialize().await?;
+    let control_session = control.new_session(2, control_home.path()).await?;
+    control.prompt(
+        3,
+        &control_session,
+        &format!(
+            "var command=await cocoa.run({});",
+            json!({"command":blocked("control")})
+        ),
+    )?;
+    assert_eq!(
+        control.response(3).await?["result"]["stopReason"],
+        "end_turn"
+    );
+    wait_file(&control_home.path().join("control.ready")).await?;
+    let control_pid =
+        Pid::from_raw(fs::read_to_string(control_home.path().join("control.ready"))?.parse()?)
+            .ok_or("pid")?;
+    for mode in ["active", "retained", "setup"] {
+        let home = configured(&server)?;
+        let mut client = Client::new(home.path())?;
+        client.initialize().await?;
+        let binary = Path::new(env!("CARGO_BIN_EXE_cocoa"))
+            .with_file_name("examples")
+            .join("mcp_fixture");
+        let mcp_mode = if mode == "setup" {
+            "block-init"
+        } else {
+            "wait"
+        };
+        client.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.path(),"mcpServers":[{"name":"local","command":binary,"args":[mcp_mode],"env":[]}]}}))?;
+        let mut owned = Vec::new();
+        if mode == "setup" {
+            wait_file(&home.path().join("blocked")).await?;
+        } else {
+            let response = client.response(2).await?;
+            let session = response["result"]["sessionId"].as_str().ok_or("session")?;
+            let child = prompt(&format!(
+                "var command=await cocoa.run({}); print('child finished');",
+                json!({"command":blocked("child")})
+            ));
+            client.prompt(3, session, &format!("print(await cocoa.wait(await cocoa.spawn({}))); var command=await cocoa.run({});", json!({"name":"worker","prompt":child}), json!({"command":blocked("root")})))?;
+            assert_eq!(
+                client.response(3).await?["result"]["stopReason"],
+                "end_turn"
+            );
+            for name in ["root", "child"] {
+                wait_file(&home.path().join(format!("{name}.ready"))).await?;
+                owned.push(
+                    Pid::from_raw(
+                        fs::read_to_string(home.path().join(format!("{name}.ready")))?.parse()?,
+                    )
+                    .ok_or("pid")?,
+                );
+            }
+            client.prompt(4, session, "await mcp.local.echo({});")?;
+            wait_file(&home.path().join("called")).await?;
+            if mode == "retained" {
+                // Exercise orphan-group SIGHUP as well as the normal running case.
+                kill_process(owned[0], Signal::STOP)?;
+            }
+        }
+        owned.push(
+            Pid::from_raw(fs::read_to_string(home.path().join("pid"))?.parse()?).ok_or("pid")?,
+        );
+        let groups = owned
+            .iter()
+            .map(|process| getpgid(Some(*process)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let owner = Pid::from_raw(client.process.child.id() as i32).ok_or("pid")?;
+        if mode == "retained" {
+            kill_process_group(owner, Signal::KILL)?;
+        } else {
+            kill_process(owner, Signal::KILL)?;
+        }
+        assert!(
+            !client
+                .process
+                .finish(Duration::from_secs(5))?
+                .status
+                .success()
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+            while owned
+                .iter()
+                .chain(&groups)
+                .any(|pid| test_kill_process(*pid).is_ok())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        // Release even a failed before-run so its fixture does not remain blocked.
+        for name in ["root", "child"] {
+            fs::write(home.path().join(format!("{name}.release")), "go")?;
+        }
+        fs::write(home.path().join("release"), "go")?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            stopped,
+            "{mode}: owned processes or cleanup helpers survived owner death"
+        );
+        for path in ["root.effect", "child.effect", "effect"] {
+            assert!(!home.path().join(path).exists(), "{mode}: {path}");
+        }
+        assert!(
+            test_kill_process(control_pid).is_ok(),
+            "another Cocoa instance lost its command"
+        );
+    }
+    fs::write(control_home.path().join("control.release"), "go")?;
+    control.prompt(4, &control_session, "print(await cocoa.wait(command));")?;
+    assert_eq!(
+        control.response(4).await?["result"]["stopReason"],
+        "end_turn"
+    );
+    assert_eq!(
+        fs::read_to_string(control_home.path().join("control.effect"))?,
+        "effect"
+    );
+    assert!(
+        control
+            .process
+            .finish(Duration::from_secs(10))?
+            .status
+            .success()
+    );
+    Ok(())
+}
+
 struct Client {
     process: CapturedProcess,
     offset: usize,
@@ -732,6 +899,7 @@ struct Client {
 
 impl Client {
     fn new(home: &Path) -> Result<Self, Box<dyn Error>> {
+        use std::os::unix::process::CommandExt;
         let child = Command::new(env!("CARGO_BIN_EXE_cocoa"))
             .env_clear()
             .env("HOME", home)
@@ -743,6 +911,7 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()?;
         Ok(Self {
             process: child.try_into()?,

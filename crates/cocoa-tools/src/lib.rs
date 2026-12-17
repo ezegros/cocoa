@@ -33,6 +33,7 @@ mod local;
 mod matching;
 #[cfg(unix)]
 mod process;
+pub mod process_guard;
 mod skills;
 
 pub use instructions::{InstructionAcceptance, ProjectEnvironment};

@@ -40,6 +40,7 @@ pub(crate) fn run(
 ) -> io::Result<ExitCode> {
     // No SDK/provider payload tracing, even when RUST_LOG requests verbose logs.
     // Diagnostics below are fixed strings; stdout belongs solely to the protocol.
+    cocoa_tools::process_guard::enable()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
