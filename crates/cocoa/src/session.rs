@@ -16,7 +16,9 @@ use cocoa::{
 };
 use cocoa_core::{
     capability::CapabilityError,
+    delivery::{DeliveryMonitor, DeliveryPublisher, DeliveryReceiver, DeliverySettingsError},
     engine::{Engine, EngineAdapters, EventPublisher, RunError, ShutdownError},
+    store::AgentId,
 };
 use cocoa_quickjs::{QuickJsExecutor, QuickJsOptions};
 use cocoa_tools::{
@@ -40,6 +42,21 @@ pub struct Session {
     stop_timeout: Duration,
 }
 
+/// Complete events from one admitted engine, including commands retained after a turn.
+/// Receivers are independent of the lossy terminal observations.
+pub struct AgentDelivery {
+    pub agent: AgentId,
+    pub receiver: DeliveryReceiver,
+    pub monitor: DeliveryMonitor,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeliverySettings {
+    pub entries: usize,
+    pub bytes: usize,
+    pub sender: tokio::sync::mpsc::Sender<AgentDelivery>,
+}
+
 impl Session {
     /// Build a root session with fresh coding tools and a private runtime.
     /// Check project paths before allocating the local backend, and finish
@@ -57,12 +74,62 @@ impl Session {
         attachment: SessionAttachment,
         mcp: Option<cocoa::mcp::McpManager>,
     ) -> Result<Self, CommandError> {
+        Self::create(configuration, attachment, mcp, None).await
+    }
+
+    /// Build a session with reliable, bounded delivery directly from the root and
+    /// every admitted child. Each engine gets its own entry/byte budget. The
+    /// receiver registry holds at most the root plus 32 retained children.
+    /// Consumers must drain events and monitor failures even between invocations;
+    /// delivery failure does not stop execution. This does not enable replay.
+    ///
+    /// # Errors
+    /// Report invalid delivery bounds or the same setup/cleanup failures as `new`.
+    pub async fn new_with_delivery(
+        configuration: config::Configuration,
+        attachment: SessionAttachment,
+        mcp: Option<cocoa::mcp::McpManager>,
+        entries: usize,
+        bytes: usize,
+    ) -> Result<(Self, tokio::sync::mpsc::Receiver<AgentDelivery>), CommandError> {
+        let (publisher, receiver) = DeliveryPublisher::channel(entries, bytes)?;
+        let (sender, deliveries) = tokio::sync::mpsc::channel(33);
+        sender
+            .try_send(AgentDelivery {
+                agent: attachment.root_agent(),
+                receiver,
+                monitor: publisher.monitor(),
+            })
+            .map_err(|_| CommandError::Agents(CapabilityError::Cancelled))?;
+        let session = Self::create(
+            configuration,
+            attachment,
+            mcp,
+            Some((
+                publisher,
+                DeliverySettings {
+                    entries,
+                    bytes,
+                    sender,
+                },
+            )),
+        )
+        .await?;
+        Ok((session, deliveries))
+    }
+
+    async fn create(
+        configuration: config::Configuration,
+        attachment: SessionAttachment,
+        mcp: Option<cocoa::mcp::McpManager>,
+        delivery: Option<(DeliveryPublisher, DeliverySettings)>,
+    ) -> Result<Self, CommandError> {
         let mcp = match mcp {
             Some(mcp) => mcp,
             None => config::mcp_manager()?,
         };
         let mut setup = McpSetup(Some(mcp.clone()));
-        let result = Self::build(configuration, attachment, mcp.clone()).await;
+        let result = Self::build(configuration, attachment, mcp.clone(), delivery).await;
         if result.is_err() {
             mcp.shutdown().await?;
         }
@@ -74,6 +141,7 @@ impl Session {
         mut configuration: config::Configuration,
         attachment: SessionAttachment,
         mcp: cocoa::mcp::McpManager,
+        delivery: Option<(DeliveryPublisher, DeliverySettings)>,
     ) -> Result<Self, CommandError> {
         let resumed = attachment.is_resumed();
         let working_directory = attachment.working_directory().await?;
@@ -135,18 +203,21 @@ impl Session {
         let shutdown_timeout = configuration.engine.limits().shutdown_timeout;
         let stop_timeout = configuration.engine.limits().settlement_timeout + shutdown_timeout;
         let (events, _) = EventPublisher::channel(64, 4096).map_err(CommandError::Events)?;
-        let factory = Arc::new(agent_factory::LocalAgentFactory::new_durable(
-            agent_factory::AgentModels {
-                aliases: configuration.candidates,
-                caller: provider.clone(),
-            },
-            configuration.store,
-            compaction,
-            working_directory.clone(),
-            environment.clone(),
-            attachment.clone(),
-            mcp.clone(),
-        ));
+        let factory = Arc::new(
+            agent_factory::LocalAgentFactory::new_durable(
+                agent_factory::AgentModels {
+                    aliases: configuration.candidates,
+                    caller: provider.clone(),
+                },
+                configuration.store,
+                compaction,
+                working_directory.clone(),
+                environment.clone(),
+                attachment.clone(),
+                mcp.clone(),
+            )
+            .with_delivery(delivery.as_ref().map(|(_, settings)| settings.clone())),
+        );
         let agents = AgentManager::attach(
             AgentLimits {
                 active: configuration.agents_active,
@@ -242,6 +313,10 @@ impl Session {
                 return Err(error);
             }
         };
+        let engine = match delivery {
+            Some((publisher, _)) => engine.with_delivery(publisher),
+            None => engine,
+        };
         Ok(Self {
             engine,
             events,
@@ -319,6 +394,8 @@ impl Drop for McpSetup {
 /// Session construction, execution and cleanup failures shared by local callers.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
+    #[error(transparent)]
+    Delivery(#[from] DeliverySettingsError),
     #[error(transparent)]
     Persistence(#[from] cocoa::persistence::PersistenceError),
     #[error("cannot restore engine: {0}")]

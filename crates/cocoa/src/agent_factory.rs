@@ -12,6 +12,7 @@ use cocoa::agents::{AgentFactory, AgentParticipant, AgentSelection};
 use cocoa_core::{
     capability::{CapabilityError, Effects},
     compaction::CompactionPolicy,
+    delivery::DeliveryPublisher,
     engine::{Engine, EngineAdapters, EngineSettings, Limits},
     store::{AgentId, InMemoryStore, Store, StoreLimits},
 };
@@ -46,6 +47,7 @@ pub struct LocalAgentFactory {
     mcp: cocoa::mcp::McpManager,
     children: BlockingMutex<Children>,
     creation: Mutex<()>,
+    delivery: Option<crate::session::DeliverySettings>,
 }
 
 impl LocalAgentFactory {
@@ -82,6 +84,7 @@ impl LocalAgentFactory {
                 stopping: false,
             }),
             creation: Mutex::new(()),
+            delivery: None,
         }
     }
 
@@ -149,6 +152,14 @@ impl LocalAgentFactory {
         Ok(())
     }
 
+    pub(crate) fn with_delivery(
+        mut self,
+        delivery: Option<crate::session::DeliverySettings>,
+    ) -> Self {
+        self.delivery = delivery;
+        self
+    }
+
     fn selected_candidates(
         &self,
         selection: &AgentSelection,
@@ -199,6 +210,23 @@ impl AgentFactory for LocalAgentFactory {
                 ));
             }
         }
+        let delivery = match &self.delivery {
+            Some(settings) => {
+                let (publisher, receiver) =
+                    DeliveryPublisher::channel(settings.entries, settings.bytes)
+                        .map_err(|_| setup_failed("Invalid child delivery bounds"))?;
+                settings
+                    .sender
+                    .try_send(crate::session::AgentDelivery {
+                        agent: id,
+                        receiver,
+                        monitor: publisher.monitor(),
+                    })
+                    .map_err(|_| setup_failed("Child delivery receiver unavailable"))?;
+                Some(publisher)
+            }
+            None => None,
+        };
         let alias = self.selected_candidates(selection)?;
         if self.session_id.is_empty()
             || self.session_id.len() > 108
@@ -350,7 +378,7 @@ impl AgentFactory for LocalAgentFactory {
             }
         };
         // Transfer completed setup even after cancellation so the supervisor owns engine cleanup.
-        Ok(Engine::new(
+        let engine = Engine::new(
             settings,
             EngineAdapters {
                 model: Arc::new(provider),
@@ -363,7 +391,11 @@ impl AgentFactory for LocalAgentFactory {
                 store,
             },
             participant.events(),
-        ))
+        );
+        Ok(match delivery {
+            Some(delivery) => engine.with_delivery(delivery),
+            None => engine,
+        })
     }
 
     async fn close(&self, _name: &str) -> Result<(), CapabilityError> {
