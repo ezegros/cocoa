@@ -519,6 +519,7 @@ fn options(kind: ProviderKind, base: &str) -> ProviderOptions {
         api_key: (kind != ProviderKind::Ollama).then(|| "summary-secret-never-log".into()),
         execution: ExecutionMode::Enabled,
         thinking_level: (kind != ProviderKind::Ollama).then_some(ThinkingLevel::High),
+        speed: None,
         session_id: "summary-fixture".into(),
     }
 }

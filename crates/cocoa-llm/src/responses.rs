@@ -20,7 +20,7 @@ use eventsource_stream::Event;
 use serde_json::{Value, json};
 
 use crate::{
-    DECODER_BYTES, ModelLimits, ProviderError, ProviderKind, instructions,
+    DECODER_BYTES, ModelLimits, ProviderError, ProviderKind, SpeedMode, instructions,
     transport::{
         CALLS, ExecutionMode, REQUEST_BYTES, ThinkingLevel, byte_limit, check_text_bytes, encode,
         encode_request, exec_cell, execution_function, identifier, protocol, subscription_failure,
@@ -36,6 +36,7 @@ pub(crate) struct Responses<'a> {
     pub session_id: &'a str,
     pub execution: ExecutionMode,
     pub thinking_level: Option<ThinkingLevel>,
+    pub speed: Option<SpeedMode>,
     pub reasoning_summary: bool,
     pub registration: Option<&'a str>,
 }
@@ -272,6 +273,9 @@ impl Responses<'_> {
         }
         if let Some(level) = self.thinking_level {
             body["reasoning"] = json!({"effort":level});
+        }
+        if let Some(speed) = self.speed {
+            body["service_tier"] = json!(speed);
         }
         if self.reasoning_summary {
             body["reasoning"]["summary"] = json!("auto");

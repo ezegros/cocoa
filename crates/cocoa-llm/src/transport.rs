@@ -63,7 +63,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CredentialResolver, DECODER_BYTES, ModelLimits, ProviderError, ProviderKind, ProviderOptions,
-    anthropic, chat_completions, responses,
+    SpeedMode, anthropic, chat_completions, responses,
 };
 
 pub(crate) const REQUEST_BYTES: usize = DECODER_BYTES;
@@ -112,6 +112,7 @@ pub struct Transport {
     session_id: String,
     execution: ExecutionMode,
     thinking_level: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
     reasoning_summary: bool,
     requests: Semaphore,
     pub(crate) model_limits: ModelLimits,
@@ -303,6 +304,11 @@ impl Transport {
         {
             return Err(ProviderError::InvalidOptions);
         }
+        if options.speed.is_some_and(|speed| {
+            !crate::speed_modes(options.kind, &options.model, &options.endpoint).contains(&speed)
+        }) {
+            return Err(ProviderError::UnsupportedSpeed);
+        }
         if options.kind.is_chat_completions() {
             chat_completions::validate_options(
                 options.kind,
@@ -328,7 +334,18 @@ impl Transport {
                     HeaderValue::from_str(key).map_err(|_| ProviderError::InvalidOptions)?;
                 authorization.set_sensitive(true);
                 headers.insert("x-api-key", authorization);
-                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+                let version = match (options.speed, options.model.as_str()) {
+                    (Some(SpeedMode::Fast), "claude-opus-5") => {
+                        headers.insert(
+                            "anthropic-beta",
+                            HeaderValue::from_static("fast-mode-2026-02-01"),
+                        );
+                        "2023-06-01"
+                    }
+                    (Some(SpeedMode::Fast), _) => "2026-10-21",
+                    _ => "2023-06-01",
+                };
+                headers.insert("anthropic-version", HeaderValue::from_static(version));
             } else {
                 let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
                     .map_err(|_| ProviderError::InvalidOptions)?;
@@ -385,6 +402,7 @@ impl Transport {
             session_id: options.session_id,
             execution: options.execution,
             thinking_level: options.thinking_level,
+            speed: options.speed,
             reasoning_summary: false,
             requests: Semaphore::new(8),
             model_limits: ModelLimits::default(),
@@ -411,6 +429,9 @@ impl Transport {
             thinking_level: self
                 .thinking_level
                 .map(|level| format!("{level:?}").to_lowercase()),
+            speed: self.speed,
+            wire_speed: body["speed"].as_str().map(str::to_owned),
+            wire_service_tier: body["service_tier"].as_str().map(str::to_owned),
             output_tokens: body["max_output_tokens"]
                 .as_u64()
                 .or_else(|| body["max_tokens"].as_u64())
@@ -597,8 +618,17 @@ impl Transport {
                             &value["usage"]
                         };
                         if let Some(counts) = counts.as_object() {
-                            for (field, count) in counts {
-                                message_usage[field] = count.clone();
+                            for field in [
+                                "input_tokens",
+                                "output_tokens",
+                                "cache_read_input_tokens",
+                                "cache_creation_input_tokens",
+                                "speed",
+                                "service_tier",
+                            ] {
+                                if let Some(count) = counts.get(field) {
+                                    message_usage[field] = count.clone();
+                                }
                             }
                             Some((
                                 anthropic::usage(&message_usage)?,
@@ -618,10 +648,18 @@ impl Transport {
                         responses::usage(&value["response"]["usage"])?
                             .map(|usage| (usage, response_terminal))
                     };
-                    if let Some((usage, complete)) = reported {
-                        attempt.report(usage, complete).await?;
-                        terminal = terminal || complete;
-                    }
+                    terminal = terminal || reported.as_ref().is_some_and(|(_, complete)| *complete);
+                    let (speed, tier) = match (self.kind, settings.endpoint_default) {
+                        (ProviderKind::Anthropic, Some(true)) => (
+                            message_usage["speed"].as_str(),
+                            message_usage["service_tier"].as_str(),
+                        ),
+                        (ProviderKind::OpenAi, Some(true)) if response_terminal => {
+                            (None, value["response"]["service_tier"].as_str())
+                        }
+                        _ => (None, None),
+                    };
+                    attempt.observe(reported, speed, tier).await?;
                 }
                 if trailing_usage_error.is_some() {
                     if terminal && let Some(error) = trailing_usage_error.take() {
@@ -747,6 +785,7 @@ impl Transport {
                 self.execution,
                 limits,
                 self.thinking_level,
+                self.speed,
             );
         }
         self.responses().body(request, limits)
@@ -789,6 +828,7 @@ impl Transport {
                         context_tokens: None,
                     },
                     self.thinking_level,
+                    self.speed,
                 )?;
                 let mut body: Value = serde_json::from_slice(&encoded)
                     .map_err(|_| protocol("invalid encoded request"))?;
@@ -870,6 +910,7 @@ impl Transport {
                 ExecutionMode::Disabled,
                 limits,
                 self.thinking_level,
+                self.speed,
             );
         }
         if self.kind.is_chat_completions() {
@@ -902,6 +943,7 @@ impl Transport {
             session_id: &self.session_id,
             execution: self.execution,
             thinking_level: self.thinking_level,
+            speed: self.speed,
             reasoning_summary: self.reasoning_summary,
             registration: self.credentials.as_ref().map(|source| source.identity()),
         }

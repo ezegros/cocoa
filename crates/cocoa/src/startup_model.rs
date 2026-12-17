@@ -223,6 +223,7 @@ fn prepare(settings: &ResolvedAlias, session_id: &str) -> Result<Provider, Confi
         api_key: settings.resolve_api_key()?,
         execution: ExecutionMode::Enabled,
         thinking_level: settings.thinking_level,
+        speed: None,
         session_id: session_id.into(),
     };
     let mut provider = match credentials {

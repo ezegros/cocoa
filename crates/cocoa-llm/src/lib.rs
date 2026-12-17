@@ -78,6 +78,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+pub use cocoa_core::accounting::SpeedMode;
 pub use transport::{ExecutionMode, ThinkingLevel};
 
 /// Incoming response-body budget, enforced before streaming JSON decoding.
@@ -476,6 +477,38 @@ impl FromStr for ProviderKind {
     }
 }
 
+/// Documented acceleration for this exact provider, model ID and endpoint.
+/// A listed mode does not imply that the caller's account or region can use it.
+#[must_use]
+pub fn speed_modes(kind: ProviderKind, model: &str, endpoint: &str) -> &'static [SpeedMode] {
+    if endpoint != kind.endpoint_default() {
+        return &[];
+    }
+    match (kind, model) {
+        (ProviderKind::OpenAi, "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" | "gpt-6.1-sol") => {
+            &[SpeedMode::Fast, SpeedMode::Ultrafast]
+        }
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.3-astra" | "gpt-6.1-terra" | "gpt-6-luna" | "gpt-6-sol" | "gpt-5.6-sol"
+            | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-5.5" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.2"
+            | "gpt-5.1" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4o" | "gpt-4o-mini",
+        )
+        | (
+            ProviderKind::Anthropic,
+            "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-5" | "claude-opus-5",
+        ) => &[SpeedMode::Fast],
+        _ => &[],
+    }
+}
+
+/// Explicit reasoning controls recognized by the native Anthropic adapter.
+/// Empty means only omission is accepted. `None` is an explicit disable request.
+#[must_use]
+pub fn anthropic_efforts(model: &str) -> &'static [ThinkingLevel] {
+    anthropic::efforts(model)
+}
+
 /// Explicit inputs. This library never discovers files, environment or credentials.
 pub struct ProviderOptions {
     pub kind: ProviderKind,
@@ -496,6 +529,9 @@ pub struct ProviderOptions {
     /// Absent preserves the model default. Unsupported explicit levels fail
     /// construction rather than being silently dropped.
     pub thinking_level: Option<ThinkingLevel>,
+    /// Optional acceleration. Explicit modes require a documented model and the
+    /// provider's default endpoint. Omission leaves service to the provider.
+    pub speed: Option<SpeedMode>,
     /// Caller-created engine-lifetime identity. Use 1..=128 ASCII letters,
     /// digits, hyphens, underscores or dots. Keep it stable across resumed
     /// requests for the same agent. Profiles with documented conversation-affinity
@@ -530,8 +566,20 @@ impl Provider {
     /// unsupported thinking levels, or report client initialization failure.
     /// Diagnostics never include the endpoint, key or remote body.
     pub fn new(options: ProviderOptions) -> Result<Self, ProviderError> {
+        Self::with_transport(options, reqwest::Client::builder())
+    }
+
+    /// Use application-trusted TLS roots or DNS resolution without changing the
+    /// endpoint. Pass a builder without default headers. Authorization, redirects,
+    /// retries and proxy policy remain provider-owned.
+    /// # Errors
+    /// Reject invalid or unsupported options and client initialization failures.
+    pub fn with_transport(
+        options: ProviderOptions,
+        transport: reqwest::ClientBuilder,
+    ) -> Result<Self, ProviderError> {
         Ok(Self {
-            inner: transport::Transport::new_profile(options, None, reqwest::Client::builder())?,
+            inner: transport::Transport::new_profile(options, None, transport)?,
         })
     }
 
@@ -598,6 +646,8 @@ pub enum ProviderError {
     InvalidOptions,
     #[error("thinking level is unsupported for this provider")]
     UnsupportedThinkingLevel,
+    #[error("speed mode is unsupported for this provider, model or endpoint")]
+    UnsupportedSpeed,
     #[error("reasoning summaries are unsupported for this provider profile")]
     UnsupportedReasoningSummary,
     #[error("model provider client initialization failed")]

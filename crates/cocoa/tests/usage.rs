@@ -508,7 +508,7 @@ fn update() -> RequestUpdate {
         usage: Some(usage()),
         usage_complete: true,
         outcome: Some(RequestOutcome::Completed),
-        error: None,
+        ..RequestUpdate::default()
     }
 }
 
@@ -518,6 +518,9 @@ fn request_settings() -> RequestSettings {
         model: "fixture".into(),
         endpoint_default: Some(true),
         thinking_level: None,
+        speed: None,
+        wire_speed: None,
+        wire_service_tier: None,
         output_tokens: None,
         reasoning_summary: false,
     }

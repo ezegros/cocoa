@@ -52,11 +52,17 @@ async fn run_export_preserves_durable_coverage_failures_and_sanitizes_private_pa
         model: "actual-root".into(),
         endpoint_default: None,
         thinking_level: Some("high".into()),
+        speed: Some(cocoa_llm::SpeedMode::Ultrafast),
+        wire_speed: None,
+        wire_service_tier: Some("ultrafast".into()),
         output_tokens: Some(137),
         reasoning_summary: false,
     };
     let mut request = accounting
         .start(RequestPurpose::Response, Some(&settings))
+        .await?;
+    request
+        .observe(None, Some("standard"), Some("priority"))
         .await?;
     request
         .report(
@@ -198,6 +204,23 @@ async fn run_export_preserves_durable_coverage_failures_and_sanitizes_private_pa
     assert_eq!(export.public_id, *session.public_id());
     assert_eq!(export.root_agent, session.root_agent());
     assert_eq!(export.agents.len(), 2);
+    assert_eq!(export.requests[0].settings.as_ref(), Some(&settings));
+    assert_eq!(
+        export.requests[0].update.reported_speed.as_deref(),
+        Some("standard")
+    );
+    assert_eq!(
+        export.requests[0].update.reported_service_tier.as_deref(),
+        Some("priority")
+    );
+    assert_eq!(
+        export.requests[0]
+            .update
+            .usage
+            .as_ref()
+            .map(|usage| usage.output_tokens),
+        Some(3)
+    );
     assert_eq!(export.requests[1].agent, child.agent);
     assert_eq!(
         export.requests[1]

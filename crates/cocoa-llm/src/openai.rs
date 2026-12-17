@@ -45,6 +45,7 @@ impl OpenAiProvider {
                 api_key: Some(options.api_key),
                 execution: options.execution,
                 thinking_level: options.thinking_level,
+                speed: None,
                 session_id: "legacy-openai".into(),
             },
             None,

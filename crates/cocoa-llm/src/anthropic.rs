@@ -12,7 +12,7 @@ use eventsource_stream::Event;
 use serde_json::{Value, json};
 
 use crate::{
-    DECODER_BYTES, ModelLimits, ProviderError, ProviderKind, instructions,
+    DECODER_BYTES, ModelLimits, ProviderError, ProviderKind, SpeedMode, instructions,
     transport::{
         CALLS, ExecutionMode, ThinkingLevel, byte_limit, check_text_bytes, encode_request,
         exec_cell, execution_function, identifier, protocol, text,
@@ -21,22 +21,25 @@ use crate::{
 
 const BLOCKS: usize = 1024;
 
+pub(crate) fn efforts(model: &str) -> &'static [ThinkingLevel] {
+    use ThinkingLevel::{High, Low, Max, Medium, None, XHigh};
+    match model {
+        "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-5" => {
+            &[Low, Medium, High, XHigh, Max]
+        }
+        "claude-opus-5" | "claude-opus-4-7" | "claude-opus-4-8" => {
+            &[None, Low, Medium, High, XHigh, Max]
+        }
+        "claude-opus-4-6" | "claude-sonnet-4-6" => &[None, Low, Medium, High, Max],
+        _ => &[],
+    }
+}
+
 pub(crate) fn validate_options(
     model: &str,
     thinking: Option<ThinkingLevel>,
 ) -> Result<(), ProviderError> {
-    let Some(level) = thinking else { return Ok(()) };
-    let adaptive = matches!(
-        model,
-        "claude-opus-4-6" | "claude-sonnet-4-6" | "claude-opus-4-7" | "claude-opus-4-8"
-    );
-    let supported = adaptive
-        && match level {
-            ThinkingLevel::Minimal => false,
-            ThinkingLevel::XHigh => matches!(model, "claude-opus-4-7" | "claude-opus-4-8"),
-            _ => true,
-        };
-    if supported {
+    if thinking.is_none_or(|level| efforts(model).contains(&level)) {
         Ok(())
     } else {
         Err(ProviderError::UnsupportedThinkingLevel)
@@ -49,6 +52,7 @@ pub(crate) fn body(
     execution: ExecutionMode,
     model_limits: ModelLimits,
     thinking_level: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
 ) -> Result<Vec<u8>, ModelError> {
     let mut messages = Vec::new();
     let mut pending = VecDeque::new();
@@ -166,6 +170,7 @@ pub(crate) fn body(
         execution,
         model_limits,
         thinking_level,
+        speed,
     )
 }
 
@@ -176,8 +181,12 @@ pub(crate) fn encode_messages(
     execution: ExecutionMode,
     model_limits: ModelLimits,
     thinking_level: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
 ) -> Result<Vec<u8>, ModelError> {
     let mut body = json!({"model":model,"messages":messages,"stream":true,"cache_control":{"type":"ephemeral"}});
+    if let Some(speed) = speed {
+        body["speed"] = json!(speed);
+    }
     if !system.is_empty() {
         body["system"] =
             json!([{"type":"text","text":system,"cache_control":{"type":"ephemeral"}}]);

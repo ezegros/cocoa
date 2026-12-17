@@ -301,6 +301,7 @@ async fn run_http_continuation(automatic: bool) -> Result<(), Box<dyn Error>> {
         api_key: Some("fixture-only".into()),
         execution: ExecutionMode::Enabled,
         thinking_level: None,
+        speed: None,
         session_id: "compaction-integration".into(),
     })?;
     let environment = local_environment(root.clone()).await?;
@@ -529,6 +530,7 @@ async fn run_http_continuation(automatic: bool) -> Result<(), Box<dyn Error>> {
         api_key: Some("fixture-only".into()),
         execution: ExecutionMode::Enabled,
         thinking_level: None,
+        speed: None,
         session_id: "compaction-integration".into(),
     })?;
     let mut resumed = Engine::resume(

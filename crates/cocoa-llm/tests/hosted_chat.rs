@@ -892,6 +892,7 @@ fn options(kind: ProviderKind, base: &str) -> ProviderOptions {
         api_key: Some("test-secret-never-log".into()),
         execution: ExecutionMode::Enabled,
         thinking_level: None,
+        speed: None,
         session_id: "hosted-chat-fixture".into(),
     }
 }

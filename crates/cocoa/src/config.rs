@@ -1983,6 +1983,7 @@ fn validate_alias(alias: &ResolvedAlias) -> Result<(), ConfigError> {
             .then(|| "validation".into()),
         execution: cocoa_llm::ExecutionMode::Enabled,
         thinking_level: alias.thinking_level,
+        speed: None,
         session_id: "configuration-validation".into(),
     };
     let mut provider = if alias.kind == ProviderKind::ChatGpt {

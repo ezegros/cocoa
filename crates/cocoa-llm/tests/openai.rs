@@ -416,6 +416,7 @@ fn profile_options(kind: ProviderKind, base: &str) -> ProviderOptions {
         api_key: (kind != ProviderKind::Ollama).then(|| "test-profile-key".into()),
         execution: ExecutionMode::Enabled,
         thinking_level: None,
+        speed: None,
         session_id: "profile-session".into(),
     }
 }
@@ -2545,6 +2546,7 @@ async fn opencode_go_uses_its_complete_path_and_stable_application_session()
         api_key: Some("test-go-key".into()),
         execution: ExecutionMode::Disabled,
         thinking_level: None,
+        speed: None,
         session_id: "engine-session-123".into(),
     })?;
     let mut engine = assemble_engine(Arc::new(provider), Box::new(NoExecution), None)?;
@@ -4540,6 +4542,7 @@ async fn http_retries_preserve_sanitized_diagnostics_and_per_attempt_accounting(
 #[derive(Default)]
 struct RetryEvidence {
     starts: AtomicUsize,
+    settings: Mutex<Vec<RequestSettings>>,
     updates: Mutex<Vec<RequestUpdate>>,
 }
 
@@ -4548,8 +4551,14 @@ impl RequestRecorder for RetryEvidence {
     async fn start(
         &self,
         _: RequestPurpose,
-        _: Option<&RequestSettings>,
+        settings: Option<&RequestSettings>,
     ) -> Result<i64, StoreError> {
+        if let Some(settings) = settings {
+            self.settings
+                .lock()
+                .map_err(|_| StoreError::InvalidRecord)?
+                .push(settings.clone());
+        }
         Ok(self.starts.fetch_add(1, Ordering::SeqCst) as i64)
     }
 
@@ -4581,6 +4590,325 @@ impl ModelProvider for AccountingProbe {
                 RequestAccounting::new(Some(self.evidence.clone())),
             )
             .await
+    }
+}
+
+#[tokio::test]
+async fn openai_speed_preserves_effort_and_records_actual_service_without_second_generation()
+-> Result<(), Box<dyn Error>> {
+    use ProviderKind::{OpenAi, XAi};
+    use cocoa_llm::SpeedMode::{Fast, Ultrafast};
+    for (kind, native, speed, wire, reported, status) in [
+        (OpenAi, true, None, None, Some("default"), 200),
+        (OpenAi, true, Some(Fast), Some("fast"), Some("default"), 200),
+        (OpenAi, true, Some(Ultrafast), Some("ultrafast"), None, 200),
+        (OpenAi, true, Some(Ultrafast), Some("ultrafast"), None, 403),
+        (OpenAi, false, None, None, Some("priority"), 200),
+        (XAi, true, None, None, Some("priority"), 200),
+    ] {
+        let fixture = SubscriptionFixture::new().await?;
+        let mut done = completed(json!([message("retained answer")]));
+        done["response"]["usage"]["speed"] = json!("fast");
+        if let Some(reported) = reported {
+            done["response"]["service_tier"] = json!(reported);
+        }
+        let started = event(
+            json!({"type":"response.created","response":{"id":"resp_1","service_tier":wire}}),
+        );
+        let response = if status == 200 {
+            ResponseTemplate::new(status).set_body_raw(started + &event(done), "text/event-stream")
+        } else {
+            ResponseTemplate::new(status).set_body_json(json!({"error":{"code":"ineligible"}}))
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&fixture.server)
+            .await;
+        let mut options = profile_options(kind, &fixture.server.uri());
+        if native {
+            options.endpoint = options.kind.endpoint_default().into();
+        }
+        options.model = "gpt-6.2-sol".into();
+        options.thinking_level = Some(ThinkingLevel::High);
+        options.speed = speed;
+        let evidence = Arc::new(RetryEvidence::default());
+        let model = AccountingProbe {
+            inner: Provider::with_transport(
+                options,
+                fixture.transport(if kind == OpenAi {
+                    "api.openai.com"
+                } else {
+                    "api.x.ai"
+                })?,
+            )?,
+            evidence: evidence.clone(),
+        };
+        let mut engine = assemble_engine(Arc::new(model), Box::new(NoExecution), None)?;
+        let result = engine
+            .run(
+                RunRequest {
+                    input: "test".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        if status == 200 {
+            assert_eq!(result?.answer, "retained answer");
+        } else {
+            assert!(matches!(
+                result,
+                Err(RunError::Model(ModelError::Rejected { .. }))
+            ));
+        }
+        let requests = fixture
+            .server
+            .received_requests()
+            .await
+            .ok_or("missing request log")?;
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body)?;
+        assert_eq!(body["model"], "gpt-6.2-sol");
+        assert_eq!(body["reasoning"], json!({"effort":"high"}));
+        assert_eq!(body.get("service_tier").and_then(Value::as_str), wire);
+        assert_eq!(body.get("service_tier").is_some(), wire.is_some());
+        assert!(
+            !body
+                .as_object()
+                .is_some_and(|body| body.contains_key("speed"))
+        );
+        let settings = evidence
+            .settings
+            .lock()
+            .map_err(|_| "poisoned evidence")?
+            .clone();
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0].speed, speed);
+        assert_eq!(settings[0].wire_service_tier.as_deref(), wire);
+        let updates = evidence
+            .updates
+            .lock()
+            .map_err(|_| "poisoned evidence")?
+            .clone();
+        let latest = updates.last().ok_or("missing final update")?;
+        assert_eq!(
+            latest.reported_service_tier.as_deref(),
+            if kind == OpenAi && native {
+                reported
+            } else {
+                None
+            }
+        );
+        assert!(latest.reported_speed.is_none());
+        assert_eq!(
+            latest.usage.as_ref().map(|usage| usage.output_tokens),
+            (status == 200).then_some(9)
+        );
+        engine.shutdown().await?;
+        fixture.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn anthropic_speed_uses_model_specific_headers_and_preserves_cumulative_usage()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_llm::SpeedMode::Fast;
+    for (model, speed, version, beta) in [
+        (
+            "claude-opus-5",
+            Some(Fast),
+            "2023-06-01",
+            Some("fast-mode-2026-02-01"),
+        ),
+        ("claude-opus-5-5", Some(Fast), "2026-10-21", None),
+        ("claude-opus-5", None, "2023-06-01", None),
+    ] {
+        let fixture = SubscriptionFixture::new().await?;
+        let mut start = json!({"type":"message_start","message":{"type":"message","id":"msg_fast","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":17,"output_tokens":1}}});
+        if speed.is_some() {
+            start["message"]["usage"]["speed"] = json!("standard");
+        }
+        let body: String = [
+            start,
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"retained text"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":11}}),
+            json!({"type":"message_stop"}),
+        ].into_iter().map(event).collect();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(1)
+            .mount(&fixture.server)
+            .await;
+        let mut options = profile_options(ProviderKind::Anthropic, &fixture.server.uri());
+        options.endpoint = options.kind.endpoint_default().into();
+        options.model = model.into();
+        options.thinking_level = Some(ThinkingLevel::High);
+        options.speed = speed;
+        let evidence = Arc::new(RetryEvidence::default());
+        let provider = AccountingProbe {
+            inner: Provider::with_transport(options, fixture.transport("api.anthropic.com")?)?,
+            evidence: evidence.clone(),
+        };
+        let mut engine = assemble_engine(Arc::new(provider), Box::new(NoExecution), None)?;
+        assert_eq!(
+            engine
+                .run(
+                    RunRequest {
+                        input: "test".into()
+                    },
+                    CancellationToken::new()
+                )
+                .await?
+                .answer,
+            "retained text"
+        );
+        let requests = fixture
+            .server
+            .received_requests()
+            .await
+            .ok_or("missing request log")?;
+        let request = &requests[0];
+        let body: Value = serde_json::from_slice(&request.body)?;
+        let wire = speed.map(cocoa_llm::SpeedMode::as_str);
+        assert_eq!(body["model"], model);
+        assert_eq!(body.get("speed").and_then(Value::as_str), wire);
+        assert_eq!(body.get("speed").is_some(), wire.is_some());
+        assert!(body.get("service_tier").is_none());
+        assert_eq!(body["output_config"], json!({"effort":"high"}));
+        assert_eq!(request.headers["anthropic-version"], version);
+        assert_eq!(
+            request
+                .headers
+                .get("anthropic-beta")
+                .and_then(|value| value.to_str().ok()),
+            beta
+        );
+        let settings = evidence
+            .settings
+            .lock()
+            .map_err(|_| "poisoned evidence")?
+            .clone();
+        assert_eq!(settings[0].wire_speed.as_deref(), wire);
+        assert!(settings[0].wire_service_tier.is_none());
+        let updates = evidence
+            .updates
+            .lock()
+            .map_err(|_| "poisoned evidence")?
+            .clone();
+        let latest = updates.last().ok_or("missing final update")?;
+        assert_eq!(latest.reported_speed.as_deref(), speed.map(|_| "standard"));
+        assert_eq!(
+            latest.usage.as_ref().map(|usage| usage.output_tokens),
+            Some(11)
+        );
+        engine.shutdown().await?;
+        fixture.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_exact_native_models_and_routes_can_request_acceleration() {
+    use cocoa_llm::{ProviderError, SpeedMode};
+    for (kind, model, speed, endpoint, supported) in [
+        (ProviderKind::OpenAi, "gpt-5.4", SpeedMode::Fast, None, true),
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.3-astra",
+            SpeedMode::Fast,
+            None,
+            true,
+        ),
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.3-astra",
+            SpeedMode::Ultrafast,
+            None,
+            false,
+        ),
+        (
+            ProviderKind::OpenAi,
+            "gpt-4o-mini",
+            SpeedMode::Fast,
+            None,
+            true,
+        ),
+        (
+            ProviderKind::OpenAi,
+            "gpt-5.4-nano",
+            SpeedMode::Fast,
+            None,
+            false,
+        ),
+        (
+            ProviderKind::OpenAi,
+            "gpt-5.4",
+            SpeedMode::Ultrafast,
+            None,
+            false,
+        ),
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol-preview",
+            SpeedMode::Fast,
+            None,
+            false,
+        ),
+        (
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            SpeedMode::Fast,
+            Some("https://example.test/v1/responses"),
+            false,
+        ),
+        (
+            ProviderKind::XAi,
+            "gpt-6.2-sol",
+            SpeedMode::Fast,
+            None,
+            false,
+        ),
+        (
+            ProviderKind::Anthropic,
+            "claude-opus-5",
+            SpeedMode::Fast,
+            None,
+            true,
+        ),
+        (
+            ProviderKind::Anthropic,
+            "claude-opus-5",
+            SpeedMode::Ultrafast,
+            None,
+            false,
+        ),
+        (
+            ProviderKind::Anthropic,
+            "claude-opus-4-6",
+            SpeedMode::Fast,
+            None,
+            false,
+        ),
+    ] {
+        let mut options = profile_options(kind, "http://127.0.0.1");
+        options.endpoint = endpoint.unwrap_or(kind.endpoint_default()).into();
+        options.model = model.into();
+        options.thinking_level = Some(ThinkingLevel::High);
+        options.speed = Some(speed);
+        let result = Provider::new(options);
+        if supported {
+            assert!(result.is_ok(), "{kind}/{model} {speed:?}");
+        } else {
+            assert!(
+                matches!(result, Err(ProviderError::UnsupportedSpeed)),
+                "{kind}/{model} {speed:?}"
+            );
+        }
     }
 }
 
@@ -5480,11 +5808,7 @@ impl SubscriptionFixture {
         credentials: Arc<dyn CredentialResolver>,
         execution: ExecutionMode,
     ) -> Result<Provider, Box<dyn Error>> {
-        let transport = reqwest::Client::builder()
-            .tls_certs_only([reqwest::Certificate::from_der(include_bytes!(
-                "fixtures/chatgpt-cert.der"
-            ))?])
-            .resolve("api.openai.com", self.address);
+        let transport = self.transport("api.openai.com")?;
         let mut options = subscription_options();
         options.execution = execution;
         Ok(Provider::chatgpt_with_transport(
@@ -5492,6 +5816,15 @@ impl SubscriptionFixture {
             credentials,
             transport,
         )?)
+    }
+
+    fn transport(&self, host: &str) -> Result<reqwest::ClientBuilder, Box<dyn Error>> {
+        Ok(reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_der(include_bytes!(
+                "fixtures/chatgpt-cert.der"
+            ))?])
+            .tls_danger_accept_invalid_hostnames(host != "api.openai.com")
+            .resolve(host, self.address))
     }
 }
 
@@ -5509,6 +5842,7 @@ fn subscription_options() -> ProviderOptions {
         api_key: None,
         execution: ExecutionMode::Enabled,
         thinking_level: None,
+        speed: None,
         session_id: "fixture-session".into(),
     }
 }

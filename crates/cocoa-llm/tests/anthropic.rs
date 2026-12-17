@@ -145,6 +145,7 @@ fn options(base: &str) -> ProviderOptions {
         api_key: Some("fixture-api-key".into()),
         execution: ExecutionMode::Enabled,
         thinking_level: None,
+        speed: None,
         session_id: "anthropic-fixture".into(),
     }
 }

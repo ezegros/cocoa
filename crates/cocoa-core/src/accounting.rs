@@ -10,6 +10,26 @@ use crate::{
     store::StoreError,
 };
 
+/// Explicit acceleration, independent of model and reasoning effort.
+/// Absence leaves service selection to the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeedMode {
+    Fast,
+    Ultrafast,
+}
+
+impl SpeedMode {
+    /// The canonical selector value shared by supported provider profiles.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+        }
+    }
+}
+
 /// Why an inference request was made. Agent identity belongs to its store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +49,12 @@ pub struct RequestSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_default: Option<bool>,
     pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_speed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_service_tier: Option<String>,
     pub output_tokens: Option<u32>,
     pub reasoning_summary: bool,
 }
@@ -51,6 +77,10 @@ pub enum RequestOutcome {
 pub struct RequestUpdate {
     pub usage: Option<Usage>,
     pub usage_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_speed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_service_tier: Option<String>,
     pub outcome: Option<RequestOutcome>,
     pub error: Option<String>,
 }
@@ -222,9 +252,47 @@ impl AccountedRequest {
     /// # Errors
     /// Propagate accounting storage failures without authorizing execution.
     pub async fn report(&mut self, usage: Usage, complete: bool) -> Result<(), ModelError> {
-        self.latest.usage = Some(usage);
-        self.latest.usage_complete = complete;
-        self.publish().await
+        self.observe(Some((usage, complete)), None, None).await
+    }
+
+    /// Retain cumulative counters and independently reported service. Missing
+    /// fields do not erase earlier evidence. Only bounded identifier-like labels
+    /// are retained, never arbitrary provider text.
+    ///
+    /// # Errors
+    /// Propagate accounting storage failures without authorizing execution.
+    pub async fn observe(
+        &mut self,
+        usage: Option<(Usage, bool)>,
+        speed: Option<&str>,
+        service_tier: Option<&str>,
+    ) -> Result<(), ModelError> {
+        let mut changed = false;
+        if let Some((usage, complete)) = usage {
+            self.latest.usage = Some(usage);
+            self.latest.usage_complete = complete;
+            changed = true;
+        }
+        for (previous, value) in [
+            (&mut self.latest.reported_speed, speed),
+            (&mut self.latest.reported_service_tier, service_tier),
+        ] {
+            if let Some(value) = value.filter(|value| {
+                (1..=32).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            }) && previous.as_deref() != Some(value)
+            {
+                *previous = Some(value.into());
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish().await
+        } else {
+            Ok(())
+        }
     }
 
     /// Retain the local terminal result, without changing provider counters.
