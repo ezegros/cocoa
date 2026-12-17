@@ -111,6 +111,7 @@ fn assert_responsive_startup(completion: StartupCompletion) -> io::Result<()> {
         assert!(provider.requests()?.is_empty());
     } else {
         if matches!(completion, StartupCompletion::Cancel) {
+            wait_state(&mut terminal, "idle")?;
             assert_cancelled_idle(&mut terminal)?;
             assert!(provider.requests()?.is_empty());
         } else {
