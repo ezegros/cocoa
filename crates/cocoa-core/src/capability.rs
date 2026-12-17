@@ -168,8 +168,9 @@ pub enum ActivityOutputKind {
     Diff,
 }
 
-/// Display metadata scoped to one admitted capability. Clones keep only the
-/// bounded notification channel alive, not the operation or its cancellation.
+/// Display metadata scoped to one admitted capability. Clones keep the bounded
+/// observation and optional complete-delivery channels alive, not the operation
+/// or its cancellation. Late updates retain the accepting invocation/operation.
 #[derive(Clone, Debug)]
 pub struct CapabilityObserver {
     operation: OperationId,
@@ -426,6 +427,10 @@ impl OperationContext {
             };
             self.append(RecordKind::OperationFinished { operation, outcome })
                 .await?;
+            self.observations.emit(EventKind::CapabilityFinished {
+                operation,
+                status: ActivityStatus::Unknown,
+            });
             self.state.lock().await.failure = Some(CapabilityError::OutputLimit);
             return Err(CapabilityError::OutputLimit);
         }

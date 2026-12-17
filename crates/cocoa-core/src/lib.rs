@@ -32,9 +32,12 @@
 //! async deadlines cannot preempt blocking adapter code. Oversized capability
 //! output retains a bounded completion/failure summary, never truncated success.
 //!
-//! Notifications have separate count/text bounds and explicit lag. They may all
-//! be lost without affecting results or evidence. Provider continuations remain
-//! opaque JSON in records/context, without provider SDK types or role/text flattening.
+//! UI notifications have separate count/text bounds and explicit lag. They may all
+//! be lost without affecting results or evidence. Opt-in [`delivery`] bypasses UI
+//! truncation with entry/byte bounds and a sticky failure signal. Owners reconcile
+//! complete text with streamed prefixes and handle delivery failure separately
+//! from execution success. Provider continuations remain opaque JSON in
+//! records/context, without provider SDK types or role/text flattening.
 //!
 //! `Engine::new` requires an initially empty store namespace reserved for its own
 //! lifetime. `Engine::resume` validates retained history and starts a fresh runtime.
@@ -50,6 +53,7 @@ pub mod accounting;
 pub mod capability;
 pub mod compaction;
 pub mod context;
+pub mod delivery;
 pub mod engine;
 pub mod execution;
 pub mod model;

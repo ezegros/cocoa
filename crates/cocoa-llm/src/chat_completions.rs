@@ -111,7 +111,7 @@ pub(crate) fn body(
                     .ok_or_else(|| protocol("incompatible continuation"))?;
                 let message = &continuation.data["message"];
                 validate_message(message, kind, DECODER_BYTES)?;
-                if action(message, execution, DECODER_BYTES)? != response.action {
+                if action(message, execution, DECODER_BYTES, None)? != response.action {
                     return Err(protocol("continuation action mismatch"));
                 }
                 if let ModelAction::Execute { cells } = &response.action {
@@ -254,7 +254,7 @@ impl ChatStream {
                 observations.reasoning_finished(0);
             }
             return std::mem::replace(self, Self::new(self.kind))
-                .completed(execution, DECODER_BYTES)
+                .completed(execution, DECODER_BYTES, observations)
                 .map(Some);
         }
         let value: Value =
@@ -489,6 +489,7 @@ impl ChatStream {
         self,
         execution: ExecutionMode,
         limit: usize,
+        observations: Option<&ObservationSink>,
     ) -> Result<ModelResponse, ModelError> {
         if !self.finished {
             return Err(protocol("missing successful finish"));
@@ -512,7 +513,7 @@ impl ChatStream {
             message["tool_calls"] = json!(self.calls.into_values().collect::<Vec<_>>());
         }
         let result = ModelResponse {
-            action: action(&message, execution, limit)?,
+            action: action(&message, execution, limit, observations)?,
             continuation: Some(ProviderData {
                 provider: self.kind.continuation_provider().into(),
                 data: json!({"message":message}),
@@ -527,6 +528,7 @@ fn action(
     message: &Value,
     execution: ExecutionMode,
     limit: usize,
+    observations: Option<&ObservationSink>,
 ) -> Result<ModelAction, ModelError> {
     if message["role"] != "assistant" || !message["refusal"].is_null() {
         return Err(protocol("unsupported assistant message"));
@@ -561,6 +563,9 @@ fn action(
                 return Err(protocol("invalid execution request"));
             }
             cells.push(exec_cell(text(&call["function"], "arguments")?, limit)?);
+        }
+        if let Some(observations) = observations {
+            observations.assistant_text_completed(content);
         }
         return Ok(ModelAction::Execute { cells });
     }

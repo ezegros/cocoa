@@ -202,6 +202,7 @@ impl ModelProvider for StartupModel {
                 && selected + 1 < self.choices.len()
                 && !cancellation.is_cancelled()
             {
+                request.observations.provider_retry_started();
                 self.selected.store(selected + 1, Ordering::Release);
                 continue;
             }

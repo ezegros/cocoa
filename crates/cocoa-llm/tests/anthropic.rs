@@ -13,6 +13,9 @@ use async_trait::async_trait;
 use cocoa_core::{
     capability::{CapabilityDescription, CapabilityError, CapabilityHost, OperationContext},
     context::BoundedContext,
+    delivery::{
+        DeliveryError, DeliveryEventKind, DeliveryOutcome, DeliveryPublisher, ModelAttempt,
+    },
     engine::{
         Engine, EngineAdapters, EngineSettings, EventPublisher, Limits, Observation, RunRequest,
     },
@@ -1863,4 +1866,292 @@ async fn request_accounting_matches_encoded_media_checkpoint_shared_data_tools_a
         assert!(String::from_utf8(received[4].body.clone())?.contains("opaque reasoning"));
     }
     Ok(())
+}
+
+struct DeliveryExecutor;
+
+#[async_trait]
+impl CellExecutor for DeliveryExecutor {
+    async fn execute(
+        &mut self,
+        cell: Cell,
+        _: &OperationContext,
+        _: CancellationToken,
+    ) -> Result<CellResponse, ExecutionError> {
+        assert_eq!(cell.code, "print(1)");
+        Ok(CellResponse::Completed {
+            printed: vec![json!(1)],
+        })
+    }
+
+    async fn shutdown(&mut self, _: CancellationToken) -> Result<ShutdownReport, ExecutionError> {
+        Ok(ShutdownReport { unresolved_work: 0 })
+    }
+}
+
+#[tokio::test]
+async fn complete_delivery_covers_all_decoders_and_completion_only_tool_commentary()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_core::engine::EventKind;
+    for kind in [
+        ProviderKind::Anthropic,
+        ProviderKind::Nvidia,
+        ProviderKind::OpenAi,
+    ] {
+        let server = MockServer::start().await;
+        let commentary = "before 🦀λ ".repeat(600);
+        let first = match kind {
+            ProviderKind::Anthropic => encode(&events(
+                vec![text_block(&commentary), call("opaque-call-id", "print(1)")],
+                "tool_use",
+            )),
+            ProviderKind::Nvidia => format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"id":"first","choices":[{"index":0,"delta":{"role":"assistant","content":commentary,"tool_calls":[{"index":0,"id":"opaque-call-id","type":"function","function":{"name":"exec","arguments":"{\"code\":\"print(1)\"}"}}]},"finish_reason":null}]}),
+                json!({"id":"first","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            ),
+            _ => format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type":"response.completed","response":{"id":"first","status":"completed","output":[
+                        {"id":"text","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":commentary}]},
+                        {"id":"call","type":"function_call","call_id":"opaque-call-id","name":"exec","arguments":"{\"code\":\"print(1)\"}","status":"completed"},
+                    ]}
+                })
+            ),
+        };
+        let final_text = "finished 🦀";
+        let second = match kind {
+            ProviderKind::Anthropic => encode(&events(vec![text_block(final_text)], "end_turn")),
+            ProviderKind::Nvidia => format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"id":"second","choices":[{"index":0,"delta":{"role":"assistant","content":final_text},"finish_reason":null}]}),
+                json!({"id":"second","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ),
+            _ => format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({
+                    "type":"response.completed","response":{"id":"second","status":"completed","output":[
+                        {"id":"text","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":final_text}]}
+                    ]}
+                })
+            ),
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requested = calls.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let text = match requested.fetch_add(1, Ordering::SeqCst) {
+                    0 => return ResponseTemplate::new(429).insert_header("retry-after", "0"),
+                    1 => &first,
+                    _ => &second,
+                };
+                ResponseTemplate::new(200).set_body_raw(text.as_str(), "text/event-stream")
+            })
+            .expect(3)
+            .mount(&server)
+            .await;
+        let mut options = options(&server.uri());
+        options.kind = kind;
+        options.model = "delivery-fixture".into();
+        let (delivery, mut receiver) = DeliveryPublisher::channel(64, 128 * 1024)?;
+        let monitor = delivery.monitor();
+        let mut engine = delivery_engine(Provider::new(options)?, delivery)?;
+        let result = engine
+            .run(
+                RunRequest {
+                    input: "execute then answer".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(result.answer, final_text);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(result.accounting.requests_started, 3);
+        engine.shutdown().await?;
+        let mut completed = Vec::new();
+        let mut attempts = Vec::new();
+        let mut deltas = [String::new(), String::new()];
+        let mut cell_started = false;
+        let mut invocation_finished = false;
+        for _ in 0..64 {
+            let event = match receiver.recv().await {
+                Ok(event) => event,
+                Err(DeliveryError::PublisherClosed) => break,
+                Err(error) => return Err(error.into()),
+            };
+            assert!(!format!("{event:?}").contains("opaque-call-id"));
+            match event.kind {
+                DeliveryEventKind::Observation(EventKind::AssistantText { text, truncated }) => {
+                    assert!(!truncated);
+                    let model = event.model.ok_or("text without attempt")?;
+                    deltas[model.round as usize].push_str(&text);
+                }
+                DeliveryEventKind::AssistantTextCompleted { text } => {
+                    let model = event.model.ok_or("completion without attempt")?;
+                    assert_eq!(
+                        model,
+                        ModelAttempt {
+                            round: completed.len() as u32,
+                            attempt: u32::from(completed.is_empty())
+                        }
+                    );
+                    assert!(text.starts_with(&deltas[model.round as usize]));
+                    completed.push(text);
+                }
+                DeliveryEventKind::ModelAttemptFinished { outcome } => {
+                    attempts.push((event.model, outcome));
+                }
+                DeliveryEventKind::Observation(EventKind::CellStarted { cell, .. }) => {
+                    assert_eq!(cell, 1);
+                    assert_eq!(completed, vec![commentary.clone()]);
+                    cell_started = true;
+                }
+                DeliveryEventKind::InvocationFinished { outcome } => {
+                    assert_eq!(outcome, DeliveryOutcome::Completed);
+                    invocation_finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(completed, [commentary.clone(), final_text.into()]);
+        assert_eq!(
+            attempts,
+            [
+                (
+                    Some(ModelAttempt {
+                        round: 0,
+                        attempt: 0
+                    }),
+                    DeliveryOutcome::Failed
+                ),
+                (
+                    Some(ModelAttempt {
+                        round: 0,
+                        attempt: 1
+                    }),
+                    DeliveryOutcome::Completed
+                ),
+                (
+                    Some(ModelAttempt {
+                        round: 1,
+                        attempt: 0
+                    }),
+                    DeliveryOutcome::Completed
+                ),
+            ]
+        );
+        assert!(cell_started && invocation_finished);
+        assert_eq!(monitor.failure(), None);
+        if kind == ProviderKind::OpenAi {
+            assert_eq!(deltas, [String::new(), String::new()]);
+        } else {
+            assert_eq!(deltas, [commentary, final_text.into()]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn complete_delivery_exposes_fragmented_unicode_and_divergent_prefixes()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_core::engine::EventKind;
+    for order in [[0, 1], [1, 0]] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut fixture = vec![start()];
+        for index in 0..2 {
+            fixture.push(json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}));
+        }
+        for index in order {
+            let text = ["α", "🦀"][index];
+            fixture.push(json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}));
+            fixture.push(json!({"type":"content_block_stop","index":index}));
+        }
+        fixture.extend(terminal("end_turn"));
+        let bytes = encode(&fixture);
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            receive_request(&mut socket).await?;
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await?;
+            for chunk in bytes.as_bytes().chunks(1) {
+                socket.write_all(chunk).await?;
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), Box<dyn Error + Send + Sync>>(())
+        });
+        let (delivery, mut receiver) = DeliveryPublisher::channel(64, 16 * 1024)?;
+        let mut engine = delivery_engine(
+            Provider::new(options(&format!("http://{address}")))?,
+            delivery,
+        )?;
+        let output = engine
+            .run(
+                RunRequest {
+                    input: "unicode".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(output.answer, "α🦀");
+        engine.shutdown().await?;
+        task.await?.map_err(|error| -> Box<dyn Error> { error })?;
+        let mut prefix = String::new();
+        let mut completion = None;
+        for _ in 0..64 {
+            match receiver.recv().await {
+                Ok(event) => match event.kind {
+                    DeliveryEventKind::Observation(EventKind::AssistantText { text, .. }) => {
+                        prefix.push_str(&text)
+                    }
+                    DeliveryEventKind::AssistantTextCompleted { text } => completion = Some(text),
+                    _ => {}
+                },
+                Err(DeliveryError::PublisherClosed) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        assert_eq!(completion.as_deref(), Some("α🦀"));
+        if order == [0, 1] {
+            assert_eq!(prefix, "α🦀");
+            assert_eq!(output.answer.strip_prefix(&prefix), Some(""));
+        } else {
+            assert_eq!(prefix, "🦀α");
+            assert_eq!(
+                output.answer.strip_prefix(&prefix),
+                None,
+                "append-only consumers must reject this divergence"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn delivery_engine(
+    provider: Provider,
+    delivery: DeliveryPublisher,
+) -> Result<Engine, Box<dyn Error>> {
+    Ok(Engine::new(
+        EngineSettings::new(Limits {
+            input_bytes: 4096,
+            output_bytes: 8192,
+            record_bytes: 1024 * 1024,
+            context_bytes: 4 * 1024 * 1024,
+            pending_operations: 2,
+            stall_timeout: Duration::from_secs(3),
+            settlement_timeout: Duration::from_millis(100),
+            shutdown_timeout: Duration::from_millis(100),
+        })?,
+        EngineAdapters {
+            model: Arc::new(provider),
+            executor: Box::new(DeliveryExecutor),
+            capabilities: Arc::new(Unused),
+            context: Arc::new(BoundedContext),
+            store: Arc::new(InMemoryStore::new(StoreLimits {
+                record_bytes: 1024 * 1024,
+            })?),
+        },
+        None,
+    )
+    .with_delivery(delivery))
 }

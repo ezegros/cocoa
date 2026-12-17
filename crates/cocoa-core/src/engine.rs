@@ -13,6 +13,10 @@ use crate::{
         SummaryAttempt,
     },
     context::{ContextAssembler, ContextError, InstructionState, PreparedContext},
+    delivery::{
+        DeliveryError, DeliveryEventKind, DeliveryOutcome, DeliveryPublisher, ModelAttempt,
+        event_text_bytes,
+    },
     execution::{CellExecutor, CellResponse, ExecutionError, RuntimeState},
     model::{
         AccountingSummary, ModelAction, ModelError, ModelProvider, ModelRequest, ModelResponse,
@@ -174,6 +178,8 @@ pub struct ProviderFailure {
 }
 
 /// Complete authoritative answer. Event closure is not a substitute for this.
+/// Execution success does not establish complete event delivery; consult that
+/// channel's terminal marker and failure monitor separately.
 #[derive(Debug, PartialEq)]
 pub struct RunOutput {
     pub invocation: InvocationId,
@@ -191,7 +197,8 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-/// Text is UTF-8 bounded independently of canonical record/feedback limits.
+/// UI text is UTF-8 bounded independently of canonical record/feedback limits.
+/// Complete delivery uses the same observations before UI truncation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EventKind {
     ModelStarted {
@@ -370,6 +377,8 @@ pub enum Observation {
 pub struct ObservationSink {
     pub(crate) invocation: InvocationId,
     pub(crate) publisher: Option<EventPublisher>,
+    delivery: Option<DeliveryPublisher>,
+    model: Option<Arc<std::sync::Mutex<ModelObservation>>>,
     progress: Option<tokio::sync::watch::Sender<tokio::time::Instant>>,
 }
 
@@ -391,7 +400,45 @@ impl ObservationSink {
 
     /// Clear the retry countdown when another transport attempt starts.
     pub fn provider_retry_started(&self) {
+        if let (Some(delivery), Some(model)) = (&self.delivery, &self.model) {
+            let mut model = model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            model.finish(delivery, self.invocation, DeliveryOutcome::Failed);
+            if let Some(attempt) = model.identity.attempt.checked_add(1) {
+                model.identity.attempt = attempt;
+                model.open = true;
+                model.text_completed = false;
+                delivery.publish(
+                    self.invocation,
+                    Some(model.identity),
+                    DeliveryEventKind::ModelAttemptStarted,
+                );
+            } else {
+                delivery.fail(DeliveryError::IdentityExhausted);
+            }
+        }
         self.emit(EventKind::ProviderRetryStarted);
+    }
+
+    /// Supply the complete assistant text accompanying a successful tool response.
+    /// Providers call this once, after validating the response, even when no text
+    /// deltas were sent. Final answers are supplied by the engine automatically.
+    /// This carries no continuation data and does not change canonical history.
+    /// Complete-delivery consumers reconcile this snapshot with streamed prefixes;
+    /// best-effort UI observers receive no extra notification.
+    pub fn assistant_text_completed(&self, text: &str) {
+        if let Some(delivery) = &self.delivery {
+            if let Some(model) = &self.model {
+                model
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .text_completed = true;
+            }
+            delivery.publish_with(self.invocation, self.model_identity(), text.len(), || {
+                DeliveryEventKind::AssistantTextCompleted { text: text.into() }
+            });
+        }
     }
 
     /// Emit provisional assistant text without blocking or changing the result.
@@ -432,6 +479,18 @@ impl ObservationSink {
     }
 
     pub(crate) fn emit(&self, kind: EventKind) {
+        if let Some(delivery) = &self.delivery {
+            delivery.publish_with(
+                self.invocation,
+                self.model_identity(),
+                event_text_bytes(&kind),
+                || DeliveryEventKind::Observation(kind.clone()),
+            );
+        }
+        self.emit_preview(kind);
+    }
+
+    fn emit_preview(&self, kind: EventKind) {
         self.progress();
         if let Some(publisher) = &self.publisher {
             publisher.publish(Event {
@@ -441,13 +500,18 @@ impl ObservationSink {
         }
     }
 
-    pub(crate) fn text(&self, text: &str, kind: impl FnOnce(String, bool) -> EventKind) {
+    pub(crate) fn text(&self, text: &str, kind: impl Fn(String, bool) -> EventKind) {
         if !text.is_empty() {
             self.progress();
         }
+        if let Some(delivery) = &self.delivery {
+            delivery.publish_with(self.invocation, self.model_identity(), text.len(), || {
+                DeliveryEventKind::Observation(kind(text.into(), false))
+            });
+        }
         if let Some(publisher) = &self.publisher {
             let (text, truncated) = preview_text(text, publisher.payload_bytes);
-            self.emit(kind(text, truncated));
+            self.emit_preview(kind(text, truncated));
         }
     }
 
@@ -456,8 +520,24 @@ impl ObservationSink {
         operation: crate::store::OperationId,
         input: &CapabilityInput,
     ) {
+        if let Some(delivery) = &self.delivery {
+            delivery.publish_with(
+                self.invocation,
+                None,
+                input.title.len().saturating_add(input.text.len()),
+                || {
+                    DeliveryEventKind::Observation(EventKind::CapabilityInput {
+                        operation,
+                        title: input.title.clone(),
+                        text: input.text.clone(),
+                        summary: input.summary,
+                        truncated: false,
+                    })
+                },
+            );
+        }
         if let Some(publisher) = &self.publisher {
-            self.emit(capability_input(operation, input, publisher.payload_bytes));
+            self.emit_preview(capability_input(operation, input, publisher.payload_bytes));
         }
     }
 
@@ -466,13 +546,93 @@ impl ObservationSink {
         operation: crate::store::OperationId,
         output: ActivityOutput,
     ) {
+        if let Some(delivery) = &self.delivery {
+            delivery.publish_with(self.invocation, None, output.text.len(), || {
+                DeliveryEventKind::Observation(EventKind::CapabilityOutput {
+                    operation,
+                    output: output.clone(),
+                })
+            });
+        }
         if let Some(publisher) = &self.publisher {
-            self.emit(capability_output(
+            self.emit_preview(capability_output(
                 operation,
                 output,
                 publisher.payload_bytes,
             ));
         }
+    }
+
+    fn for_model(&self, round: u32) -> Self {
+        let mut observations = self.clone();
+        if let Some(delivery) = &self.delivery {
+            let identity = ModelAttempt { round, attempt: 0 };
+            observations.model = Some(Arc::new(std::sync::Mutex::new(ModelObservation {
+                identity,
+                open: true,
+                text_completed: false,
+            })));
+            delivery.publish(
+                self.invocation,
+                Some(identity),
+                DeliveryEventKind::ModelAttemptStarted,
+            );
+        }
+        observations
+    }
+
+    fn model_identity(&self) -> Option<ModelAttempt> {
+        self.model.as_ref().map(|model| {
+            model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .identity
+        })
+    }
+
+    fn finish_model(&self, outcome: DeliveryOutcome) {
+        if let (Some(delivery), Some(model)) = (&self.delivery, &self.model) {
+            model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish(delivery, self.invocation, outcome);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ModelObservation {
+    identity: ModelAttempt,
+    open: bool,
+    text_completed: bool,
+}
+
+impl ModelObservation {
+    fn finish(
+        &mut self,
+        delivery: &DeliveryPublisher,
+        invocation: InvocationId,
+        outcome: DeliveryOutcome,
+    ) {
+        if self.open {
+            if outcome == DeliveryOutcome::Completed && !self.text_completed {
+                delivery.fail(DeliveryError::MissingTextCompletion);
+            }
+            delivery.publish(
+                invocation,
+                Some(self.identity),
+                DeliveryEventKind::ModelAttemptFinished { outcome },
+            );
+            self.open = false;
+        }
+    }
+}
+
+struct ModelObservationGuard(ObservationSink);
+
+impl Drop for ModelObservationGuard {
+    fn drop(&mut self) {
+        self.0.finish_model(DeliveryOutcome::Failed);
     }
 }
 
@@ -482,6 +642,7 @@ pub struct Engine {
     adapters: EngineAdapters,
     next: u64,
     events: Option<EventPublisher>,
+    delivery: Option<DeliveryPublisher>,
     state: EngineState,
     cells_started: usize,
     requires_empty_store: bool,
@@ -515,6 +676,7 @@ impl Engine {
             adapters,
             next: 0,
             events,
+            delivery: None,
             state: EngineState::Ready,
             cells_started: 0,
             requires_empty_store: true,
@@ -522,6 +684,16 @@ impl Engine {
             compaction_attempt: None,
             accounting: RequestAccounting::default(),
         }
+    }
+
+    /// Enable complete delivery for future invocations, alongside optional lossy
+    /// UI observations. Attach before running; this does not replay prior events.
+    /// Delivery failure is independent of execution. Owners must monitor failure
+    /// and must not treat `RunOutput` as delivery success. See [`crate::delivery`].
+    #[must_use]
+    pub fn with_delivery(mut self, delivery: DeliveryPublisher) -> Self {
+        self.delivery = Some(delivery);
+        self
     }
 
     /// Restore reconciled history with a fresh, exclusively owned executor.
@@ -797,6 +969,34 @@ impl Engine {
         steering: &mut tokio::sync::mpsc::Receiver<UserInput>,
         recovery: Option<&tokio::sync::mpsc::Sender<ProviderFailure>>,
     ) -> Result<RunOutput, RunError> {
+        let previous = self.next;
+        let result = self
+            .run_invocation_inner(request, cancellation, steering, recovery)
+            .await;
+        if self.next != previous
+            && let Some(delivery) = &self.delivery
+        {
+            let outcome = match &result {
+                Ok(_) => DeliveryOutcome::Completed,
+                Err(RunError::TurnCancelled { .. }) => DeliveryOutcome::Cancelled,
+                Err(_) => DeliveryOutcome::Failed,
+            };
+            delivery.publish(
+                InvocationId(self.next),
+                None,
+                DeliveryEventKind::InvocationFinished { outcome },
+            );
+        }
+        result
+    }
+
+    async fn run_invocation_inner(
+        &mut self,
+        request: RunRequest,
+        cancellation: CancellationToken,
+        steering: &mut tokio::sync::mpsc::Receiver<UserInput>,
+        recovery: Option<&tokio::sync::mpsc::Sender<ProviderFailure>>,
+    ) -> Result<RunOutput, RunError> {
         if !matches!(self.state, EngineState::Ready) {
             return Err(RunError::Stopped);
         }
@@ -849,6 +1049,8 @@ impl Engine {
         let observations = ObservationSink {
             invocation,
             publisher: self.events.clone(),
+            delivery: self.delivery.clone(),
+            model: None,
             progress: Some(progress),
         };
         let result = {
@@ -893,6 +1095,8 @@ impl Engine {
         ObservationSink {
             invocation,
             publisher: self.events.clone(),
+            delivery: self.delivery.clone(),
+            model: None,
             progress: None,
         }
         .emit(EventKind::ExecutionState { running: false });
@@ -916,6 +1120,7 @@ impl Engine {
                             self.adapters.store.as_ref(),
                             Some(invocation),
                             self.settings.limits.record_bytes,
+                            self.delivery.as_ref(),
                         )
                         .await?;
                         self.complete_cancelled_cells(invocation).await?;
@@ -1242,14 +1447,22 @@ impl Engine {
                 return Err(ContextError::Limit.into());
             }
             observations.progress();
-            let (request, instruction_state) = self
+            let (mut request, instruction_state) = self
                 .prepare_model_request(executor_description, &operations, &cancellation)
                 .await?;
             if !steering.is_empty() {
                 continue;
             }
             operations.check().await?;
-            observations.emit(EventKind::ModelStarted { round });
+            let model_observations = observations.for_model(round);
+            let _model_guard = ModelObservationGuard(model_observations.clone());
+            request.observations = model_observations.clone();
+            model_observations.emit(EventKind::ModelStarted { round });
+            if round == u32::MAX
+                && let Some(delivery) = &self.delivery
+            {
+                delivery.fail(DeliveryError::IdentityExhausted);
+            }
             round = round.saturating_add(1);
             let shared_context = request.context.shared_update().cloned();
             let response = self
@@ -1285,9 +1498,13 @@ impl Engine {
             let RecordKind::ModelCompleted { response, .. } = record.kind else {
                 unreachable!("model acceptance constructs only ModelCompleted records");
             };
-            observations.emit(EventKind::ModelFinished {
+            if let ModelAction::Final { answer } = &response.action {
+                model_observations.assistant_text_completed(answer);
+            }
+            model_observations.emit(EventKind::ModelFinished {
                 executing: matches!(response.action, ModelAction::Execute { .. }),
             });
+            model_observations.finish_model(DeliveryOutcome::Completed);
             match response.action {
                 ModelAction::Final { answer } => {
                     if !steering.is_empty() {
@@ -1295,9 +1512,8 @@ impl Engine {
                     }
                     self.finish_invocation(invocation, InvocationOutcome::Completed)
                         .await?;
-                    observations.text(&answer, |text, truncated| EventKind::AnswerCompleted {
-                        text,
-                        truncated,
+                    model_observations.text(&answer, |text, truncated| {
+                        EventKind::AnswerCompleted { text, truncated }
                     });
                     let accounting = self.accounting.summary()?;
                     return Ok(RunOutput {
@@ -1474,6 +1690,7 @@ impl Engine {
                 Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
                 Err(error) => error,
             };
+            request.observations.finish_model(DeliveryOutcome::Failed);
             let (retry, decision) = tokio::sync::oneshot::channel();
             let decision = async {
                 recovery
@@ -1547,6 +1764,21 @@ impl Engine {
                 self.settings.limits.record_bytes,
             )
             .await?;
+            if let Some(delivery) = &self.delivery
+                && started.contains(&(model, ordinal))
+            {
+                // Cells execute serially; only the latest started cell can remain pending.
+                delivery.publish(
+                    invocation,
+                    None,
+                    DeliveryEventKind::Observation(EventKind::CellFinished {
+                        cell: self.cells_started,
+                        status: ActivityStatus::Interrupted,
+                        text: String::new(),
+                        truncated: false,
+                    }),
+                );
+            }
         }
         Ok(())
     }
@@ -1607,7 +1839,8 @@ impl Engine {
                 reconcile(
                     self.adapters.store.as_ref(),
                     invocation,
-                    self.settings.limits.record_bytes
+                    self.settings.limits.record_bytes,
+                    self.delivery.as_ref(),
                 )
             ),
         );
@@ -1852,6 +2085,7 @@ async fn reconcile(
     store: &dyn Store,
     invocation: Option<InvocationId>,
     record_bytes: usize,
+    delivery: Option<&DeliveryPublisher>,
 ) -> Result<(), StoreError> {
     let Some(invocation) = invocation else {
         return Ok(());
@@ -1887,6 +2121,16 @@ async fn reconcile(
             record_bytes,
         )
         .await?;
+        if let Some(delivery) = delivery {
+            delivery.publish(
+                invocation,
+                None,
+                DeliveryEventKind::Observation(EventKind::CapabilityFinished {
+                    operation: *operation,
+                    status: ActivityStatus::Unknown,
+                }),
+            );
+        }
     }
     Ok(())
 }

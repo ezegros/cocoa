@@ -319,6 +319,13 @@ pub trait ModelProvider: Send + Sync {
     }
 
     /// Produce one complete response. Partial transport output is not a response.
+    /// Report assistant deltas through the request's observations. For tool
+    /// responses, also call `assistant_text_completed` with all accompanying text,
+    /// including completion-only text and empty text, after validation. The engine
+    /// supplies final-answer completion from `ModelAction::Final`. Never send
+    /// opaque continuation data as text. Model observations must not outlive this
+    /// request. Automatic retries must call `provider_retry_started` before output
+    /// from the new attempt so complete-delivery identities remain distinct.
     ///
     /// # Errors
     /// Return transport, protocol or cancellation failures. Providers may retry

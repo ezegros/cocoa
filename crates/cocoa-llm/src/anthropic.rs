@@ -90,7 +90,7 @@ pub(crate) fn body(
                     .filter(|data| data.provider == ProviderKind::Anthropic.continuation_provider())
                     .ok_or_else(|| protocol("incompatible continuation"))?;
                 let message = &continuation.data["message"];
-                if action(message, execution, DECODER_BYTES)? != response.action {
+                if action(message, execution, DECODER_BYTES, None)? != response.action {
                     return Err(protocol("continuation action mismatch"));
                 }
                 if let ModelAction::Execute { cells } = &response.action {
@@ -241,7 +241,7 @@ impl MessageStream {
         self.accept(&event.event, &value, DECODER_BYTES, observations)?;
         if value["type"] == "message_stop" {
             return std::mem::take(self)
-                .completed(execution, DECODER_BYTES)
+                .completed(execution, DECODER_BYTES, observations)
                 .map(Some);
         }
         Ok(None)
@@ -450,6 +450,7 @@ impl MessageStream {
         self,
         execution: ExecutionMode,
         limit: usize,
+        observations: Option<&ObservationSink>,
     ) -> Result<ModelResponse, ModelError> {
         if !self.stopped {
             return Err(protocol("missing message_stop"));
@@ -463,7 +464,7 @@ impl MessageStream {
             content.push(block.value);
         }
         message["content"] = json!(content);
-        let action = action(&message, execution, limit)?;
+        let action = action(&message, execution, limit, observations)?;
         Ok(ModelResponse {
             action,
             continuation: Some(ProviderData {
@@ -479,6 +480,7 @@ fn action(
     message: &Value,
     execution: ExecutionMode,
     limit: usize,
+    observations: Option<&ObservationSink>,
 ) -> Result<ModelAction, ModelError> {
     if message["type"] != "message" || message["role"] != "assistant" {
         return Err(protocol("invalid assistant message"));
@@ -528,7 +530,12 @@ fn action(
     }
     match (text(message, "stop_reason")?, cells.is_empty()) {
         ("end_turn", true) if !answer.is_empty() => Ok(ModelAction::Final { answer }),
-        ("tool_use", false) => Ok(ModelAction::Execute { cells }),
+        ("tool_use", false) => {
+            if let Some(observations) = observations {
+                observations.assistant_text_completed(&answer);
+            }
+            Ok(ModelAction::Execute { cells })
+        }
         _ => Err(protocol("Messages response did not finish successfully")),
     }
 }

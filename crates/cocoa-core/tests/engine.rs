@@ -10,6 +10,9 @@ use cocoa_core::{
     },
     compaction::{Checkpoint, CheckpointLimits, CheckpointProposal, CompactionPolicy, Recap},
     context::BoundedContext,
+    delivery::{
+        DeliveryError, DeliveryEventKind, DeliveryOutcome, DeliveryPublisher, ModelAttempt,
+    },
     engine::{Engine, EngineAdapters, EngineSettings, Limits, RunRequest},
     execution::{
         Cell, CellExecutor, CellResponse as CellOutcome, ExecutionError, FeedbackError,
@@ -3326,4 +3329,733 @@ fn selective_proposal() -> CheckpointProposal {
         },
         evidence: vec![],
     }
+}
+
+struct CompleteTextModel;
+
+#[async_trait]
+impl ModelProvider for CompleteTextModel {
+    async fn respond(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        let mut answer = "λ🦀".repeat(701);
+        request.observations.reasoning_started(7);
+        request.observations.reasoning_text(7, "public summary");
+        request.observations.reasoning_finished(7);
+        request.observations.assistant_text(&answer);
+        for index in 0..192 {
+            let text = format!("{index}é ");
+            request.observations.assistant_text(&text);
+            answer.push_str(&text);
+            if index % 8 == 7 {
+                tokio::task::yield_now().await;
+            }
+        }
+        answer.push('終');
+        Ok(ModelResponse {
+            action: ModelAction::Final { answer },
+            continuation: Some(ProviderData {
+                provider: "fixture".into(),
+                data: json!({"opaque":"never publish this continuation"}),
+            }),
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn complete_delivery_preserves_unicode_bursts_and_terminal_text() -> Result<(), Box<dyn Error>>
+{
+    use cocoa_core::engine::{EventKind, EventPublisher, Observation};
+
+    let (delivery, mut receiver) = DeliveryPublisher::channel(32, 32 * 1024)?;
+    let monitor = delivery.monitor();
+    let (previews, mut unread_previews) = EventPublisher::channel(64, 4096)?;
+    let mut engine = Engine::new(
+        settings()?,
+        EngineAdapters {
+            model: Arc::new(CompleteTextModel),
+            executor: Box::new(ArithmeticExecutor),
+            capabilities: Arc::new(ArithmeticHost),
+            context: Arc::new(BoundedContext),
+            store: store()?,
+        },
+        Some(previews),
+    )
+    .with_delivery(delivery);
+    let (result, consumed) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            engine.run(
+                RunRequest {
+                    input: "complete text".into()
+                },
+                CancellationToken::new()
+            ),
+            async {
+                let mut prefix = String::new();
+                let mut chunks = 0;
+                let mut completed = false;
+                let mut model_finished = false;
+                for _ in 0..256 {
+                    let event = receiver.recv().await?;
+                    assert_eq!(event.invocation, InvocationId(1));
+                    assert!(!format!("{event:?}").contains("never publish this continuation"));
+                    match event.kind {
+                        DeliveryEventKind::Observation(EventKind::AssistantText {
+                            text,
+                            truncated,
+                        }) => {
+                            assert_eq!(
+                                event.model,
+                                Some(ModelAttempt {
+                                    round: 0,
+                                    attempt: 0
+                                })
+                            );
+                            assert!(!truncated);
+                            if chunks == 0 {
+                                assert_eq!(text, "λ🦀".repeat(701));
+                            }
+                            prefix.push_str(&text);
+                            chunks += 1;
+                        }
+                        DeliveryEventKind::AssistantTextCompleted { text } => {
+                            assert!(!completed);
+                            assert_eq!(text.strip_prefix(&prefix), Some("終"));
+                            prefix = text;
+                            completed = true;
+                        }
+                        DeliveryEventKind::ModelAttemptFinished { outcome } => {
+                            assert!(completed);
+                            assert_eq!(outcome, DeliveryOutcome::Completed);
+                            model_finished = true;
+                        }
+                        DeliveryEventKind::InvocationFinished { outcome } => {
+                            assert!(model_finished);
+                            assert_eq!(outcome, DeliveryOutcome::Completed);
+                            assert_eq!(chunks, 193);
+                            return Ok::<_, Box<dyn Error>>(prefix);
+                        }
+                        _ => {}
+                    }
+                }
+                Err("missing invocation terminal".into())
+            }
+        )
+    })
+    .await?;
+    assert_eq!(result?.answer, consumed?);
+    assert_eq!(monitor.failure(), None);
+    assert!(matches!(
+        unread_previews.recv().await,
+        Observation::Lagged { .. }
+    ));
+    engine.shutdown().await?;
+    assert_eq!(receiver.recv().await, Err(DeliveryError::PublisherClosed));
+    Ok(())
+}
+
+struct CommentaryModel;
+
+#[async_trait]
+impl ModelProvider for CommentaryModel {
+    async fn respond(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        let observations = request.observations.clone();
+        let response = ArithmeticModel.respond(request, cancellation).await?;
+        if matches!(response.action, ModelAction::Execute { .. }) {
+            observations.assistant_text("Before ");
+            observations.assistant_text_completed("Before execution λ");
+        }
+        Ok(response)
+    }
+}
+
+struct RetainedCommandHost {
+    observer: tokio::sync::Mutex<Option<cocoa_core::capability::CapabilityObserver>>,
+}
+
+#[async_trait]
+impl CapabilityHost for RetainedCommandHost {
+    fn descriptions(&self) -> Vec<CapabilityDescription> {
+        ArithmeticHost.descriptions()
+    }
+    async fn call(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        limits: WorkLimits,
+        cancellation: CancellationToken,
+    ) -> Result<serde_json::Value, CapabilityError> {
+        ArithmeticHost
+            .call(name, arguments, limits, cancellation)
+            .await
+    }
+    async fn observe_outcome(
+        &self,
+        _: &str,
+        _: &serde_json::Value,
+        _: &OperationOutcome,
+        observer: cocoa_core::capability::CapabilityObserver,
+    ) {
+        observer.status(cocoa_core::engine::ActivityStatus::Running);
+        *self.observer.lock().await = Some(observer);
+    }
+}
+
+#[tokio::test]
+async fn complete_delivery_orders_tool_rounds_and_late_command_completion()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_core::engine::{ActivityStatus, EventKind};
+    let host = Arc::new(RetainedCommandHost {
+        observer: tokio::sync::Mutex::new(None),
+    });
+    let (delivery, mut receiver) = DeliveryPublisher::channel(64, 32 * 1024)?;
+    let mut engine = Engine::new(
+        settings()?,
+        EngineAdapters {
+            model: Arc::new(CommentaryModel),
+            executor: Box::new(ArithmeticExecutor),
+            capabilities: host.clone(),
+            context: Arc::new(BoundedContext),
+            store: store()?,
+        },
+        None,
+    )
+    .with_delivery(delivery);
+    for invocation in 1..=2 {
+        let result = engine
+            .run(
+                RunRequest {
+                    input: "calculate".into(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(result.invocation, InvocationId(invocation));
+        assert_eq!(result.answer, "23, not 32");
+        let mut text = Vec::new();
+        let mut statuses = Vec::new();
+        for _ in 0..64 {
+            let event = receiver.recv().await?;
+            assert_eq!(event.invocation, InvocationId(invocation));
+            match event.kind {
+                DeliveryEventKind::AssistantTextCompleted { text: completed } => {
+                    text.push((event.model, completed))
+                }
+                DeliveryEventKind::Observation(EventKind::CapabilityStarted {
+                    operation,
+                    name,
+                    truncated,
+                }) => {
+                    assert_eq!(
+                        text,
+                        vec![(
+                            Some(ModelAttempt {
+                                round: 0,
+                                attempt: 0
+                            }),
+                            "Before execution λ".into()
+                        )]
+                    );
+                    assert_eq!(operation.0, 1);
+                    assert_eq!(name, "multiply");
+                    assert!(!truncated);
+                }
+                DeliveryEventKind::Observation(EventKind::CapabilityFinished {
+                    operation,
+                    status,
+                }) => {
+                    assert_eq!(operation.0, 1);
+                    statuses.push(status);
+                }
+                DeliveryEventKind::InvocationFinished { outcome } => {
+                    assert_eq!(outcome, DeliveryOutcome::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if invocation == 1 {
+            assert_eq!(statuses, vec![ActivityStatus::Running]);
+            assert_eq!(
+                text,
+                vec![
+                    (
+                        Some(ModelAttempt {
+                            round: 0,
+                            attempt: 0
+                        }),
+                        "Before execution λ".into()
+                    ),
+                    (
+                        Some(ModelAttempt {
+                            round: 1,
+                            attempt: 0
+                        }),
+                        "23, not 32".into()
+                    ),
+                ]
+            );
+        } else {
+            assert!(statuses.is_empty());
+            assert_eq!(
+                text,
+                vec![(
+                    Some(ModelAttempt {
+                        round: 0,
+                        attempt: 0
+                    }),
+                    "23, not 32".into()
+                )]
+            );
+        }
+    }
+    engine.shutdown().await?;
+    let observer = host
+        .observer
+        .lock()
+        .await
+        .take()
+        .ok_or("missing command observer")?;
+    observer.output(ActivityOutput {
+        text: "é".repeat(3000),
+        kind: ActivityOutputKind::Command,
+        summary: None,
+        truncated: true,
+    });
+    observer.status(ActivityStatus::Failed { exit_code: Some(9) });
+    let output = receiver.recv().await?;
+    assert_eq!(output.invocation, InvocationId(1));
+    assert!(
+        matches!(output.kind, DeliveryEventKind::Observation(EventKind::CapabilityOutput { operation, output }) if operation.0 == 1 && output.text == "é".repeat(3000) && output.truncated)
+    );
+    let terminal = receiver.recv().await?;
+    assert_eq!(terminal.invocation, InvocationId(1));
+    assert_eq!(terminal.model, None);
+    assert!(
+        matches!(terminal.kind, DeliveryEventKind::Observation(EventKind::CapabilityFinished { operation, status: ActivityStatus::Failed { exit_code: Some(9) } }) if operation.0 == 1)
+    );
+    drop(observer);
+    assert_eq!(receiver.recv().await, Err(DeliveryError::PublisherClosed));
+    Ok(())
+}
+
+struct DeliveryRetryModel(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl ModelProvider for DeliveryRetryModel {
+    async fn respond(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            request.observations.assistant_text("failed partial λ");
+            return Err(ModelError::Transport {
+                message: "private provider diagnostic".into(),
+            });
+        }
+        request
+            .observations
+            .provider_retry_scheduled(429, std::time::Instant::now());
+        request.observations.provider_retry_started();
+        request.observations.assistant_text("accepted ");
+        Ok(ModelResponse {
+            action: ModelAction::Final {
+                answer: "accepted ✅".into(),
+            },
+            continuation: None,
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn complete_delivery_separates_failed_manual_and_transport_attempts()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_core::engine::EventKind;
+    for retry in [false, true] {
+        let (delivery, mut receiver) = DeliveryPublisher::channel(64, 16 * 1024)?;
+        let records = store()?;
+        let mut engine = Engine::new(
+            settings()?,
+            EngineAdapters {
+                model: Arc::new(DeliveryRetryModel(std::sync::atomic::AtomicUsize::new(0))),
+                executor: Box::new(ArithmeticExecutor),
+                capabilities: Arc::new(ArithmeticHost),
+                context: Arc::new(BoundedContext),
+                store: records.clone(),
+            },
+            None,
+        )
+        .with_delivery(delivery);
+        let (recovery, mut failures) =
+            tokio::sync::mpsc::channel::<cocoa_core::engine::ProviderFailure>(1);
+        let (_, mut steering) = tokio::sync::mpsc::channel(1);
+        let (result, decision) = tokio::join!(
+            engine.run_with_recovery(
+                RunRequest {
+                    input: "retry".into()
+                },
+                CancellationToken::new(),
+                &mut steering,
+                &recovery
+            ),
+            async {
+                let failure = failures.recv().await.ok_or("missing failure")?;
+                if retry {
+                    failure.retry.send(()).map_err(|()| "retry closed")?;
+                }
+                Ok::<_, Box<dyn Error>>(())
+            }
+        );
+        decision?;
+        assert_eq!(result.is_ok(), retry);
+        engine.shutdown().await?;
+        let mut finished = Vec::new();
+        let mut partial = Vec::new();
+        let mut completed = Vec::new();
+        let mut terminal = None;
+        for _ in 0..64 {
+            let event = match receiver.recv().await {
+                Ok(event) => event,
+                Err(DeliveryError::PublisherClosed) => break,
+                Err(error) => return Err(error.into()),
+            };
+            assert!(!format!("{event:?}").contains("private provider diagnostic"));
+            match event.kind {
+                DeliveryEventKind::ModelAttemptFinished { outcome } => {
+                    finished.push((event.model, outcome))
+                }
+                DeliveryEventKind::Observation(EventKind::AssistantText { text, .. }) => {
+                    partial.push((event.model, text))
+                }
+                DeliveryEventKind::AssistantTextCompleted { text } => {
+                    completed.push((event.model, text))
+                }
+                DeliveryEventKind::InvocationFinished { outcome } => terminal = Some(outcome),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            partial[0],
+            (
+                Some(ModelAttempt {
+                    round: 0,
+                    attempt: 0
+                }),
+                "failed partial λ".into()
+            )
+        );
+        assert_eq!(
+            finished[0],
+            (
+                Some(ModelAttempt {
+                    round: 0,
+                    attempt: 0
+                }),
+                DeliveryOutcome::Failed
+            )
+        );
+        if retry {
+            assert_eq!(
+                finished,
+                vec![
+                    (
+                        Some(ModelAttempt {
+                            round: 0,
+                            attempt: 0
+                        }),
+                        DeliveryOutcome::Failed
+                    ),
+                    (
+                        Some(ModelAttempt {
+                            round: 0,
+                            attempt: 1
+                        }),
+                        DeliveryOutcome::Failed
+                    ),
+                    (
+                        Some(ModelAttempt {
+                            round: 0,
+                            attempt: 2
+                        }),
+                        DeliveryOutcome::Completed
+                    ),
+                ]
+            );
+            assert_eq!(
+                partial[1],
+                (
+                    Some(ModelAttempt {
+                        round: 0,
+                        attempt: 2
+                    }),
+                    "accepted ".into()
+                )
+            );
+            assert_eq!(
+                completed,
+                vec![(
+                    Some(ModelAttempt {
+                        round: 0,
+                        attempt: 2
+                    }),
+                    "accepted ✅".into()
+                )]
+            );
+            assert_eq!(terminal, Some(DeliveryOutcome::Completed));
+        } else {
+            assert_eq!(finished.len(), 1);
+            assert!(completed.is_empty());
+            assert_eq!(terminal, Some(DeliveryOutcome::Failed));
+        }
+        let records = records.load().await?.into_records();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record.kind, RecordKind::ModelCompleted { .. }))
+                .count(),
+            usize::from(retry)
+        );
+        assert!(!format!("{records:?}").contains("failed partial"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn complete_delivery_bounds_and_receiver_loss_are_sticky() -> Result<(), Box<dyn Error>> {
+    assert!(DeliveryPublisher::channel(0, 1).is_err());
+    assert!(DeliveryPublisher::channel(1, 0).is_err());
+    assert!(DeliveryPublisher::channel(usize::MAX, 1).is_err());
+    for (entries, bytes, expected) in [
+        (1, 16 * 1024, DeliveryError::EntriesExceeded),
+        (64, 1, DeliveryError::BytesExceeded),
+        (64, 16 * 1024, DeliveryError::MissingTextCompletion),
+    ] {
+        let (delivery, mut receiver) = DeliveryPublisher::channel(entries, bytes)?;
+        let mut monitor = delivery.monitor();
+        let mut engine = engine(store()?)?.with_delivery(delivery);
+        assert_eq!(
+            engine
+                .run(
+                    RunRequest {
+                        input: "no blocking".into()
+                    },
+                    CancellationToken::new()
+                )
+                .await?
+                .answer,
+            "23, not 32"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), monitor.failed()).await?,
+            expected
+        );
+        assert_eq!(receiver.recv().await, Err(expected));
+        engine.shutdown().await?;
+        drop(receiver);
+        assert_eq!(monitor.failure(), Some(expected));
+    }
+    let (delivery, receiver) = DeliveryPublisher::channel(64, 16 * 1024)?;
+    let mut monitor = delivery.monitor();
+    drop(receiver);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), monitor.failed()).await?,
+        DeliveryError::ReceiverClosed
+    );
+    let mut engine = engine(store()?)?.with_delivery(delivery);
+    assert_eq!(
+        engine
+            .run(
+                RunRequest {
+                    input: "receiver gone".into()
+                },
+                CancellationToken::new()
+            )
+            .await?
+            .answer,
+        "23, not 32"
+    );
+    engine.shutdown().await?;
+    assert_eq!(monitor.failure(), Some(DeliveryError::ReceiverClosed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn complete_delivery_never_blocks_cancellation_or_unknown_tool_settlement()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_core::engine::{ActivityStatus, EventKind, RunError};
+    for entries in [1, 64] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancellation = CancellationToken::new();
+        let (delivery, mut receiver) = DeliveryPublisher::channel(entries, 16 * 1024)?;
+        let monitor = delivery.monitor();
+        let mut engine = Engine::new(
+            settings()?,
+            EngineAdapters {
+                model: Arc::new(CommentaryModel),
+                executor: Box::new(ArithmeticExecutor),
+                capabilities: Arc::new(PendingHost {
+                    started: started.clone(),
+                }),
+                context: Arc::new(BoundedContext),
+                store: store()?,
+            },
+            None,
+        )
+        .with_delivery(delivery);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                engine.run(
+                    RunRequest {
+                        input: "cancel".into()
+                    },
+                    cancellation.clone()
+                ),
+                async {
+                    started.notified().await;
+                    cancellation.cancel();
+                }
+            )
+        })
+        .await?;
+        assert!(
+            matches!(result, Err(RunError::Settlement { cause, .. }) if matches!(*cause, RunError::Cancelled))
+        );
+        engine.shutdown().await?;
+        if entries == 1 {
+            assert_eq!(monitor.failure(), Some(DeliveryError::EntriesExceeded));
+            assert_eq!(receiver.recv().await, Err(DeliveryError::EntriesExceeded));
+        } else {
+            let mut settled = Vec::new();
+            for _ in 0..64 {
+                match receiver.recv().await {
+                    Ok(event) => match event.kind {
+                        DeliveryEventKind::Observation(EventKind::CapabilityFinished {
+                            operation,
+                            status,
+                        }) => {
+                            assert_eq!(operation.0, 1);
+                            assert_eq!(status, ActivityStatus::Unknown);
+                            settled.push("tool");
+                        }
+                        DeliveryEventKind::Observation(EventKind::CellFinished {
+                            cell,
+                            status,
+                            ..
+                        }) => {
+                            assert_eq!(cell, 1);
+                            assert_eq!(status, ActivityStatus::Interrupted);
+                            settled.push("cell");
+                        }
+                        DeliveryEventKind::InvocationFinished { outcome } => {
+                            assert_eq!(outcome, DeliveryOutcome::Failed);
+                            settled.push("invocation");
+                        }
+                        _ => {}
+                    },
+                    Err(DeliveryError::PublisherClosed) => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            assert_eq!(settled, ["tool", "cell", "invocation"]);
+        }
+    }
+    Ok(())
+}
+
+struct ByteBudgetModel {
+    ready: tokio::sync::Notify,
+    published: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+    chunks: usize,
+}
+
+#[async_trait]
+impl ModelProvider for ByteBudgetModel {
+    async fn respond(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<ModelResponse, ModelError> {
+        self.ready.notified().await;
+        for _ in 0..self.chunks {
+            request.observations.assistant_text(&"é".repeat(1000));
+        }
+        self.published.notify_one();
+        self.finish.notified().await;
+        Ok(ModelResponse {
+            action: ModelAction::Final {
+                answer: "é".repeat(1000 * self.chunks),
+            },
+            continuation: None,
+            usage: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn complete_delivery_counts_utf8_and_aggregate_bytes_and_releases_on_receive()
+-> Result<(), Box<dyn Error>> {
+    use cocoa_core::{delivery::DeliveryEvent, engine::EventKind};
+    let event_bytes = size_of::<DeliveryEvent>() + 2000;
+    for (chunks, bytes, fits) in [
+        (1, event_bytes, true),
+        (1, event_bytes - 1, false),
+        (2, event_bytes * 2 - 1, false),
+    ] {
+        let model = Arc::new(ByteBudgetModel {
+            ready: tokio::sync::Notify::new(),
+            published: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+            chunks,
+        });
+        let (delivery, mut receiver) = DeliveryPublisher::channel(64, bytes)?;
+        let monitor = delivery.monitor();
+        let mut engine = Engine::new(
+            settings()?,
+            EngineAdapters {
+                model: model.clone(),
+                executor: Box::new(ArithmeticExecutor),
+                capabilities: Arc::new(ArithmeticHost),
+                context: Arc::new(BoundedContext),
+                store: store()?,
+            },
+            None,
+        )
+        .with_delivery(delivery);
+        let (result, checked) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(engine.run(RunRequest { input: "byte bounds".into() }, CancellationToken::new()), async {
+                for _ in 0..8 {
+                    if matches!(receiver.recv().await?.kind, DeliveryEventKind::Observation(EventKind::ModelStarted { .. })) { break; }
+                }
+                model.ready.notify_one();
+                model.published.notified().await;
+                if fits {
+                    assert_eq!(monitor.failure(), None);
+                    let event = receiver.recv().await?;
+                    assert!(matches!(event.kind, DeliveryEventKind::Observation(EventKind::AssistantText { text, truncated: false }) if text == "é".repeat(1000)));
+                } else {
+                    assert_eq!(monitor.failure(), Some(DeliveryError::BytesExceeded));
+                    assert_eq!(receiver.recv().await, Err(DeliveryError::BytesExceeded));
+                }
+                model.finish.notify_one();
+                Ok::<_, Box<dyn Error>>(())
+            })
+        }).await?;
+        checked?;
+        assert_eq!(result?.answer, "é".repeat(1000 * chunks));
+        // The full completion and its following lifecycle events cannot all fit
+        // without draining; the first failure must still be the byte budget.
+        assert_eq!(monitor.failure(), Some(DeliveryError::BytesExceeded));
+        engine.shutdown().await?;
+    }
+    Ok(())
 }

@@ -160,7 +160,7 @@ impl Responses<'_> {
                     let output = continuation.data["output"]
                         .as_array()
                         .ok_or_else(|| protocol("invalid continuation"))?;
-                    let action = self.action(output, self.execution, DECODER_BYTES)?;
+                    let action = self.action(output, self.execution, DECODER_BYTES, None)?;
                     if action != response.action {
                         return Err(protocol("continuation action mismatch"));
                     }
@@ -306,6 +306,7 @@ impl Responses<'_> {
         response: &Value,
         execution: ExecutionMode,
         limit: usize,
+        observations: Option<&ObservationSink>,
     ) -> Result<ModelResponse, ModelError> {
         if response["status"] != "completed"
             || !response["error"].is_null()
@@ -316,8 +317,8 @@ impl Responses<'_> {
         let output = response["output"]
             .as_array()
             .ok_or_else(|| protocol("missing output"))?;
-        let action = self.action(output, execution, limit)?;
         let usage = usage(&response["usage"])?;
+        let action = self.action(output, execution, limit, observations)?;
         let result = ModelResponse {
             action,
             continuation: Some(ProviderData {
@@ -338,6 +339,7 @@ impl Responses<'_> {
         output: &[Value],
         execution: ExecutionMode,
         limit: usize,
+        observations: Option<&ObservationSink>,
     ) -> Result<ModelAction, ModelError> {
         if output.len() > OUTPUT_ITEMS {
             return Err(protocol("output item limit"));
@@ -416,6 +418,9 @@ impl Responses<'_> {
             }
         }
         if !cells.is_empty() {
+            if let Some(observations) = observations {
+                observations.assistant_text_completed(&answer);
+            }
             return Ok(ModelAction::Execute { cells });
         }
         if answer.is_empty() {
@@ -573,7 +578,7 @@ impl OutputStream {
                     response["output"] = Value::Array(output);
                 }
                 self.validate(response)?;
-                let result = profile.completed(response, execution, output_bytes)?;
+                let result = profile.completed(response, execution, output_bytes, observations)?;
                 if let Some(observations) = observations
                     && let Some(items) = response["output"].as_array()
                 {
