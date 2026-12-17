@@ -141,7 +141,8 @@ async fn summary_json_is_complete_and_bound_to_one_attempt() -> Result<(), Box<d
     ] {
         let attempt = SummaryAttempt::prepare(&snapshot, through, policy())?;
         let source = summary_user(&attempt)?;
-        let valid = summary_output(source, "Never publish.");
+        let mut valid = summary_output(source, "Never publish.");
+        valid.sort_all_objects();
         let text = serde_json::to_string(&valid)?;
         let output = match invalid {
             "duplicate_root" => text.replacen("\"additions\":", "\"changes\":[],\"additions\":", 1),
@@ -157,6 +158,7 @@ async fn summary_json_is_complete_and_bound_to_one_attempt() -> Result<(), Box<d
             "truncated" => text[..text.len() - 1].into(),
             _ => unreachable!(),
         };
+        assert_ne!(output, text, "fixture did not construct {invalid}");
         assert!(
             attempt
                 .finish(&snapshot, &output, checkpoint_limits())

@@ -823,9 +823,9 @@ fn validate_outcomes(contract: &Value, evidence: &Value, report: &mut Report) {
             );
             continue;
         };
-        let matches = object(actual)
-            .keys()
-            .eq(object(&contract["aliases"]).keys());
+        let aliases = object(&contract["aliases"]);
+        let matches = object(actual).len() == aliases.len()
+            && object(actual).keys().all(|name| aliases.contains_key(name));
         report.add("accuracy", matched(matches), "outcome_aliases", collection);
         for (alias, name) in object(&contract["aliases"]) {
             let original = evidence["participants"]

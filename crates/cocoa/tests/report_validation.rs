@@ -232,6 +232,7 @@ fn outcome_aliases_envelopes_and_saved_note_bytes_remain_exact() -> Result<(), B
     fixture.contract["notes"] = json!({"report.md":"reviewer"});
     fixture.evidence["notes"] = json!({"report.md":{"text":"reviewer answer"}});
     fixture.write()?;
+    fixture.evidence.sort_all_objects();
     let saved = serde_json::to_string(&fixture.evidence)?;
     let reversed = saved.replace(r#""audit":{"answer":"reviewer answer","name":"reviewer","status":"completed"},"tests":{"answer":"tester answer","name":"tester","status":"completed"}"#,
         r#""tests":{"status":"completed","name":"tester","answer":"tester answer"},"audit":{"status":"completed","name":"reviewer","answer":"reviewer answer"}"#);
