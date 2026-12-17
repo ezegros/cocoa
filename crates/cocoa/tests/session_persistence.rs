@@ -43,7 +43,12 @@ async fn run_export_preserves_durable_coverage_failures_and_sanitizes_private_pa
         .database
         .create_session(fixture._directory.path())
         .await?;
-    let root = session.root_store_with_settings(limits(), effective_settings())?;
+    let mut effective = effective_settings();
+    let protocol = effective.protocol.clone();
+    let mut profile = effective.aliases["main"].clone();
+    profile.account.clone_from(&effective.account);
+    effective.aliases.insert("main".into(), profile.clone());
+    let root = session.root_store_with_settings(limits(), effective)?;
     root.append(&input("sensitive user prompt retained", 1), None)
         .await?;
     let accounting = RequestAccounting::new(root.request_recorder(InvocationId(1)));
@@ -267,6 +272,45 @@ async fn run_export_preserves_durable_coverage_failures_and_sanitizes_private_pa
     }
     assert!(encoded.contains("sensitive user prompt retained"));
     assert!(export.sensitivity.contains("sensitive"));
+    let participating_child = session
+        .agent_store_with_instruction_state(child.agent, limits())
+        .await?;
+    assert!(matches!(
+        participating_child
+            .set_root_speed(
+                profile.clone(),
+                &protocol,
+                Some(cocoa_llm::SpeedMode::Ultrafast)
+            )
+            .await,
+        Err(PersistenceError::SettingsMismatch)
+    ));
+    assert_eq!(
+        session.export_run(ExportLimits::default()).await?.settings,
+        export.settings
+    );
+    let mut different_model = profile.clone();
+    different_model.model = "different-model".into();
+    assert!(matches!(
+        root.set_root_speed(different_model, &protocol, Some(cocoa_llm::SpeedMode::Fast))
+            .await,
+        Err(PersistenceError::SettingsMismatch)
+    ));
+    root.set_root_speed(profile.clone(), &protocol, Some(cocoa_llm::SpeedMode::Fast))
+        .await?;
+    let cocoa::persistence::StoredSessionSettings::Bound { effective } = session.settings().await?
+    else {
+        return Err("missing bound settings".into());
+    };
+    assert_eq!(effective.speed, Some(cocoa_llm::SpeedMode::Fast));
+    assert_eq!(effective.aliases["main"].speed, None);
+    assert_eq!(
+        session.export_run(ExportLimits::default()).await?.requests[0]
+            .settings
+            .as_ref(),
+        Some(&settings)
+    );
+    root.set_root_speed(profile, &protocol, None).await?;
     assert_eq!(
         serde_json::to_string(&session.export_run(ExportLimits::default()).await?)?,
         encoded
@@ -3483,6 +3527,7 @@ fn effective_settings() -> cocoa::persistence::EffectiveSessionSettings {
         endpoint: None,
         account: Some("account-id".into()),
         thinking_level: None,
+        speed: None,
         reasoning_summary: false,
         execution_version: 1,
         aliases: std::collections::BTreeMap::from([(
@@ -3493,6 +3538,7 @@ fn effective_settings() -> cocoa::persistence::EffectiveSessionSettings {
                 endpoint: None,
                 account: None,
                 thinking_level: None,
+                speed: None,
                 reasoning_summary: false,
                 output_tokens: None,
                 context_tokens: None,

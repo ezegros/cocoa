@@ -232,7 +232,7 @@ async fn create_transaction(
     }))
 }
 
-async fn bind_settings(
+pub(super) async fn bind_settings(
     connection: &mut SqliteConnection,
     store: &SqliteStore,
     effective: &EffectiveSessionSettings,
@@ -247,6 +247,47 @@ async fn bind_settings(
         .bind(store.attachment.epoch)
         .execute(&mut *connection)
         .await?;
+    Ok(())
+}
+
+pub(super) async fn set_root_speed(
+    store: &SqliteStore,
+    selected: &EffectiveSessionSettings,
+) -> Result<(), PersistenceError> {
+    let mut writer = tokio::time::timeout(WAIT, store.attachment.database.writer.lock())
+        .await
+        .map_err(|_| PersistenceError::Busy)?;
+    writer.settle().await?;
+    writer.attachment = Some(Arc::clone(&store.attachment.lease));
+    let mut transaction = writer.connection()?.begin_with("BEGIN IMMEDIATE").await?;
+    reads::authority(&mut transaction, store).await?;
+    if let StoredSessionSettings::Bound { mut effective } =
+        sessions::settings(&mut transaction, store.attachment.session_id).await?
+    {
+        effective.speed = selected.speed;
+        if !effective.can_resolve_limits_to(selected) {
+            if reads::holds_model_output(&mut transaction, store.attachment.session_id, store.agent)
+                .await?
+            {
+                return Err(PersistenceError::SettingsMismatch);
+            }
+            // A cancelled startup can leave a different candidate active before any response pins it.
+            let profile = selected
+                .aliases
+                .get(&selected.alias)
+                .ok_or(PersistenceError::SettingsMismatch)?;
+            effective.select_model(profile.clone(), &selected.protocol, selected.speed);
+            if !effective.can_resolve_limits_to(selected) {
+                return Err(PersistenceError::SettingsMismatch);
+            }
+        }
+    }
+    bind_settings(&mut transaction, store, selected).await?;
+    transaction.commit().await.map_err(|error| {
+        tracing::error!(%error, "session speed commit needs reconciliation");
+        PersistenceError::OutcomeUnknown
+    })?;
+    writer.attachment = None;
     Ok(())
 }
 

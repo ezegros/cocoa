@@ -13,6 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use cocoa_core::{
+    accounting::SpeedMode,
     compaction::Checkpoint,
     context::InstructionState,
     store::{
@@ -714,6 +715,7 @@ impl SqliteStore {
         &self,
         profile: EffectiveAliasSettings,
         protocol: &str,
+        speed: Option<SpeedMode>,
     ) -> Result<(), PersistenceError> {
         let settings = self
             .settings
@@ -723,17 +725,66 @@ impl SqliteStore {
             .lock()
             .map_err(|_| PersistenceError::SettingsMismatch)?;
         let mut selected = settings.clone();
-        selected.provider = profile.provider.clone();
-        selected.protocol = protocol.into();
-        selected.model = profile.model.clone();
-        selected.endpoint = profile.endpoint.clone();
-        selected.account = profile.account.clone();
-        selected.thinking_level = profile.thinking_level.clone();
-        selected.reasoning_summary = profile.reasoning_summary;
-        selected.aliases.insert(selected.alias.clone(), profile);
+        selected.select_model(profile, protocol, speed);
         selected.validate()?;
         *settings = selected;
         Ok(())
+    }
+
+    /// Persist the root's requested speed between turns. `profile` includes the
+    /// active candidate's configured speed, which remains the alias snapshot.
+    /// Before retained output, the active candidate can be a startup fallback.
+    /// Earlier requests and history remain unchanged.
+    ///
+    /// # Errors
+    /// Reject non-root stores, stale ownership, incompatible settings or write failures.
+    pub async fn set_root_speed(
+        &self,
+        profile: EffectiveAliasSettings,
+        protocol: &str,
+        speed: Option<SpeedMode>,
+    ) -> Result<(), PersistenceError> {
+        if self.agent != self.attachment.root_agent {
+            return Err(PersistenceError::SettingsMismatch);
+        }
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or(PersistenceError::SettingsMismatch)?
+            .clone();
+        let request = self.attachment.database.request()?;
+        let mut operation =
+            tokio::time::timeout(WAIT, Arc::clone(&self.attachment.operation).lock_owned())
+                .await
+                .map_err(|_| PersistenceError::Busy)?;
+        if matches!(*operation, AttachmentState::Uncertain { .. }) {
+            return Err(PersistenceError::OutcomeUnknown);
+        }
+        let mut selected = settings
+            .lock()
+            .map_err(|_| PersistenceError::SettingsMismatch)?
+            .clone();
+        selected.select_model(profile, protocol, speed);
+        selected.validate()?;
+        *operation = AttachmentState::Uncertain { agent: self.agent };
+        let store = self.clone();
+        let (result, mut operation) = tokio::spawn(async move {
+            let _request = request;
+            let result = writes::set_root_speed(&store, &selected)
+                .await
+                .and_then(|()| {
+                    *settings
+                        .lock()
+                        .map_err(|_| PersistenceError::SettingsMismatch)? = selected;
+                    Ok(())
+                });
+            (result, operation)
+        })
+        .await?;
+        if !matches!(result, Err(PersistenceError::OutcomeUnknown)) {
+            *operation = AttachmentState::Ready;
+        }
+        result
     }
 }
 

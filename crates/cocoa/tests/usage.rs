@@ -576,6 +576,7 @@ fn settings() -> EffectiveSessionSettings {
         endpoint: None,
         account: None,
         thinking_level: None,
+        speed: None,
         reasoning_summary: false,
         execution_version: 1,
         aliases: BTreeMap::from([(
@@ -586,6 +587,7 @@ fn settings() -> EffectiveSessionSettings {
                 endpoint: None,
                 account: None,
                 thinking_level: None,
+                speed: None,
                 reasoning_summary: false,
                 output_tokens: None,
                 context_tokens: None,

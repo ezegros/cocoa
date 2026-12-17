@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use cocoa_core::{
+    accounting::SpeedMode,
     capability::Effects,
     context::{ContextContent, InstructionState},
     store::{
@@ -30,6 +31,9 @@ pub struct EffectiveSessionSettings {
     pub endpoint: Option<String>,
     pub account: Option<String>,
     pub thinking_level: Option<String>,
+    /// Root selection, independent of the saved child alias preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedMode>,
     pub reasoning_summary: bool,
     pub execution_version: u32,
     pub aliases: BTreeMap<String, EffectiveAliasSettings>,
@@ -44,6 +48,8 @@ pub struct EffectiveAliasSettings {
     pub endpoint: Option<String>,
     pub account: Option<String>,
     pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedMode>,
     pub reasoning_summary: bool,
     pub output_tokens: Option<u32>,
     /// Pinned model window. Missing legacy metadata may resolve on resume.
@@ -414,6 +420,23 @@ impl EffectiveSessionSettings {
             }
         }
         previous == *resolved
+    }
+
+    pub(super) fn select_model(
+        &mut self,
+        profile: EffectiveAliasSettings,
+        protocol: &str,
+        speed: Option<SpeedMode>,
+    ) {
+        self.provider.clone_from(&profile.provider);
+        self.protocol = protocol.into();
+        self.model.clone_from(&profile.model);
+        self.endpoint.clone_from(&profile.endpoint);
+        self.account.clone_from(&profile.account);
+        self.thinking_level.clone_from(&profile.thinking_level);
+        self.speed = speed;
+        self.reasoning_summary = profile.reasoning_summary;
+        self.aliases.insert(self.alias.clone(), profile);
     }
 
     pub(super) fn validate(&self) -> Result<(), PersistenceError> {

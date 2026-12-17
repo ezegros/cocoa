@@ -26,7 +26,7 @@ use cocoa::{
 use cocoa_core::engine::{
     Engine, EventKind, EventReceiver, Observation, ProviderFailure, RunError, RunRequest,
 };
-use cocoa_llm::ThinkingLevel;
+use cocoa_llm::{SpeedMode, ThinkingLevel};
 #[cfg(unix)]
 use crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 const ALIAS_LOCKED_NOTICE: &str =
     "Alias and model are fixed for this session. Start a new session to change them.";
+const SPEED_BUSY_NOTICE: &str = "Change speed after the current turn settles.";
 const REWIND_NOTICE: &str = "Rewound into a new session before the selected prompt. Files are unchanged. JavaScript bindings and handles are reset. Shared context and child agents are not copied. The original session is preserved.";
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +94,7 @@ struct PreparedStartup {
     session: Session,
     model_label: String,
     thinking_level: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,6 +173,7 @@ pub(crate) async fn run(
             .as_ref()
             .ok()
             .and_then(|configuration| configuration.thinking_level);
+        let speed = configuration.as_ref().ok().and_then(|configuration| configuration.speed);
         let selection_missing = matches!(&configuration, Err(config::ConfigError::AliasRequired));
         let setup_needed = selection_missing
             || selection.alias.is_some() && matches!(&configuration, Err(config::ConfigError::Alias));
@@ -200,7 +203,7 @@ pub(crate) async fn run(
             },
             None => directory.display().to_string(),
         };
-        show_selection(chat, &label, &model_label, thinking_level);
+        show_selection(chat, &label, &model_label, thinking_level, speed);
         let onboarding = match if resume.is_some() { Ok((std::collections::BTreeMap::new(), false)) } else { config::aliases().and_then(|aliases| Ok((aliases, config::has_configured_providers()?))) } {
             Ok((aliases, has_providers)) => {
                 chat.set_aliases(&config::alias_names(&aliases));
@@ -222,7 +225,7 @@ pub(crate) async fn run(
         if let Some(target) = restored {
             thinking_level = target.thinking_level;
             chat.restore_transcript(&target.records);
-            show_selection(chat, &label, &target.model_label, thinking_level);
+            show_selection(chat, &label, &target.model_label, thinking_level, target.speed);
             if target.relocated { chat.notice(&format!("Session relocated to {}", target.directory.display())); }
             if let Some(active) = target.session.as_ref() {
                 chat.set_input_bytes(active.input_bytes)?;
@@ -364,9 +367,11 @@ async fn session(
         mut model,
         mut thinking,
         mut choice,
+        mut speed,
     } = selection;
     if let Some(name) = &model
         && !name.contains('/')
+        && speed.is_none()
     {
         alias = Some(name.clone());
         model = None;
@@ -406,7 +411,7 @@ async fn session(
                     }
                 }
                 if polled.settings_saved && owned.is_none() {
-                    match resolve_selection(config::Selection { alias: alias.clone(), model: model.clone(), thinking, choice }).await {
+                    match resolve_selection(config::Selection { alias: alias.clone(), model: model.clone(), thinking, choice, speed }).await {
                         Ok(configuration) => {
                             show_configuration(chat, &directory_label, &configuration);
                         }
@@ -422,12 +427,62 @@ async fn session(
                 } else {
                     keyboard(chat, commands, &mut dirty)?
                 };
-                let (action, picked_choice) = match action {
-                    Action::SelectAliasChoice { alias, choice } => (Action::Command(format!("/model {alias}")), Some(choice)),
-                    action => (action, None),
+                let action = match action {
+                    Action::Command(command) => {
+                        let mut words = command.split_whitespace();
+                        match (words.next(), words.next(), words.next(), words.next()) {
+                            (Some("/model" | "/models"), Some(name), level, None) => {
+                                let thinking = match level.map(config::parse_thinking).transpose() {
+                                    Ok(level) => level.and_then(|choice| choice.0),
+                                    Err(error) => { chat.input_notice(&error.to_string()); dirty = true; continue; }
+                                };
+                                Action::SelectModel(config::Selection { model: Some(name.into()), thinking, ..Default::default() })
+                            }
+                            _ => Action::Command(command),
+                        }
+                    }
+                    action => action,
                 };
                 match action {
                     Action::Exit => return Ok(()),
+                    Action::SelectModel(selection) => {
+                        if owned.is_some() && !switching_allowed(attachment, chat).await {
+                            chat.input_notice(ALIAS_LOCKED_NOTICE);
+                        } else if commands.save.is_some() {
+                            chat.input_notice("A local change is still being saved. Try again after it finishes.");
+                        } else {
+                            match resolve_selection(selection.clone()).await {
+                                Ok(configuration) => {
+                                    if release_session(owned, attachment, commands, chat).await? {
+                                        events = None;
+                                    }
+                                    model = selection.model.filter(|name| name.contains('/'));
+                                    alias = model.is_none().then(|| configuration.alias.clone());
+                                    thinking = selection.thinking;
+                                    speed = selection.speed;
+                                    choice = selection.choice;
+                                    show_configuration(chat, &directory_label, &configuration);
+                                }
+                                Err(error) => chat.input_notice(&error.to_string()),
+                            }
+                        }
+                        dirty = true;
+                    }
+                    Action::SetSpeed(requested) => {
+                        if let Some(active) = owned.as_mut() {
+                            match active.provider.set_speed(requested).await {
+                                Ok(()) => {
+                                    show_pinned_selection(chat, &directory_label, attachment).await;
+                                    if model.is_some() { speed = requested; }
+                                    if let Err(error) = active.remembered.set_direct_speed(requested) {
+                                        chat.input_notice(&format!("Session speed saved; cannot remember direct selection: {error}"));
+                                    }
+                                }
+                                Err(error) => chat.input_notice(&error.to_string()),
+                            }
+                        }
+                        dirty = true;
+                    }
                     Action::Retry | Action::Cancel if !recoveries.pending.is_empty() => {
                         recoveries.decide(action, chat, commands, Status::Idle);
                         dirty = true;
@@ -558,7 +613,7 @@ async fn session(
                                 }
                                 (config::SessionAction::New, _) => {
                                     let configuration = resolve_selection(config::Selection::default()).await;
-                                    Ok(PreparedSwitch { attachment: None, session: None, records: Vec::new(), directory: working_directory.clone(), selected: configuration.as_ref().map(|configuration| configuration.alias.clone()).unwrap_or_else(|_| "unconfigured".into()), model_label: configuration.as_ref().map(configuration_label).unwrap_or_else(|_| "unconfigured".into()), thinking_level: configuration.as_ref().ok().and_then(|configuration| configuration.thinking_level), relocated: false })
+                                    Ok(PreparedSwitch { attachment: None, session: None, records: Vec::new(), directory: working_directory.clone(), selected: configuration.as_ref().map(|configuration| configuration.alias.clone()).unwrap_or_else(|_| "unconfigured".into()), model_label: configuration.as_ref().map(configuration_label).unwrap_or_else(|_| "unconfigured".into()), thinking_level: configuration.as_ref().ok().and_then(|configuration| configuration.thinking_level), speed: configuration.as_ref().ok().and_then(|configuration| configuration.speed), relocated: false })
                                 }
                                 _ => unreachable!("picker commands returned above"),
                             };
@@ -582,7 +637,8 @@ async fn session(
                             let selected = target.selected;
                             if selected.contains('/') { alias = None; model = Some(selected.clone()); } else { alias = (selected != "unconfigured").then(|| selected.clone()); model = None; }
                             choice = None;
-                            thinking = None;
+                            thinking = model.as_ref().and(target.thinking_level);
+                            speed = model.as_ref().and(target.speed);
                             chat.restore_transcript(&target.records);
                             chat.set_input_bytes(target.session.as_ref().map_or(65_536, |active| active.input_bytes))?;
                             if let Some(input) = &restored_prompt {
@@ -594,7 +650,7 @@ async fn session(
                             chat.set_working_directory(&working_directory);
                             commands.working_directory.clone_from(&working_directory);
                             commands.path_checked = None;
-                            show_selection(chat, &directory_label, &target.model_label, target.thinking_level);
+                            show_selection(chat, &directory_label, &target.model_label, target.thinking_level, target.speed);
                             match cocoa_tools::skill_commands(&working_directory, std::env::home_dir().as_deref()) {
                                 Ok(skills) => chat.set_skills(skills),
                                 Err(error) => chat.notice(&format!("Cannot discover skill commands: {error}")),
@@ -609,31 +665,24 @@ async fn session(
                             continue;
                         }
                         let mut words = command.split_whitespace();
-                        let parts = (words.next(), words.next(), words.next(), words.next());
+                        let parts = (words.next(), words.next());
                         match parts {
-                            (Some(verb @ ("/model" | "/models")), name, level, None) => {
+                            (Some("/speed"), None) => {
+                                if let Some(active) = owned.as_ref() {
+                                    if let Some(picker) = Dialog::speed_picker(&active.provider.current_settings()) {
+                                        commands.dialog = Some(picker);
+                                    } else {
+                                        chat.input_notice(&config::ConfigError::UnsupportedSpeed.to_string());
+                                    }
+                                } else {
+                                    chat.input_notice("Choose startup speed in /models; use /speed between turns.");
+                                }
+                            }
+                            (Some(verb @ ("/model" | "/models")), None) => {
                                 if owned.is_some() && !switching_allowed(attachment, chat).await {
                                     chat.input_notice(ALIAS_LOCKED_NOTICE);
                                 } else if commands.save.is_some() {
                                     chat.input_notice("A local change is still being saved. Try again after it finishes.");
-                                } else if let Some(name) = name {
-                                    let level = match level.map(config::parse_thinking).transpose() {
-                                        Ok(level) => level.and_then(|choice| choice.0),
-                                        Err(error) => { chat.input_notice(&error.to_string()); dirty = true; continue; }
-                                    };
-                                    match resolve_selection(config::Selection { alias: None, model: Some(name.into()), thinking: level, choice: picked_choice }).await {
-                                        Ok(configuration) => {
-                                            if release_session(owned, attachment, commands, chat).await? {
-                                                events = None;
-                                            }
-                                            alias = (!name.contains('/')).then(|| configuration.alias.clone());
-                                            model = name.contains('/').then(|| name.into());
-                                            thinking = level;
-                                            choice = picked_choice;
-                                            show_configuration(chat, &directory_label, &configuration);
-                                        }
-                                        Err(error) => chat.input_notice(&error.to_string()),
-                                    }
                                 } else {
                                     commands.dialog = Some(if verb == "/models" { Dialog::model_picker() } else { Dialog::models() });
                                     if let Some(job) = commands.catalogue.take() {
@@ -670,8 +719,9 @@ async fn session(
                                         alias = Some(entries[next].key.clone());
                                         model = None;
                                         thinking = None;
+                                        speed = None;
                                         choice = Some(entries[next].choice);
-                                        show_selection(chat, &directory_label, &format!("{}/{} · {}", entries[next].provider, entries[next].key, entries[next].model), entries[next].thinking_level);
+                                        show_selection(chat, &directory_label, &format!("{}/{} · {}", entries[next].provider, entries[next].key, entries[next].model), entries[next].thinking_level, entries[next].speed);
                                     }
                                 }
                                 (Err(error), _) | (_, Err(error)) => chat.input_notice(&error.to_string()),
@@ -691,18 +741,19 @@ async fn session(
                                 if attachment.is_none() {
                                     *attachment = Some(session_data::create(data_directory, &working_directory).await?);
                                 }
-                                let configuration = resolve_selection(config::Selection { alias: alias.clone(), model: model.clone(), thinking, choice })
+                                let configuration = resolve_selection(config::Selection { alias: alias.clone(), model: model.clone(), thinking, choice, speed })
                                     .await.map_err(crate::session::CommandError::from)?;
                                 let model_label = configuration_label(&configuration);
                                 let thinking_level = configuration.thinking_level;
+                                let speed = configuration.speed;
                                 let Some(attached) = attachment.as_ref() else { unreachable!("created above"); };
                                 let session = Session::new(configuration, attached.clone(), mcp).await?;
-                                Ok::<_, StartupError>(PreparedStartup { session, model_label, thinking_level })
+                                Ok::<_, StartupError>(PreparedStartup { session, model_label, thinking_level, speed })
                             };
                             let (result, disposition) = during_startup(initialization, terminal, chat, commands, interrupt).await;
                             let initialization_error = match result {
                                 Ok(prepared) => {
-                                    show_selection(chat, &directory_label, &prepared.model_label, prepared.thinking_level);
+                                    show_selection(chat, &directory_label, &prepared.model_label, prepared.thinking_level, prepared.speed);
                                     commands.mcp = Some(prepared.session.mcp.clone());
                                     chat.set_message_steering(prepared.session.message_steering);
                                     *owned = Some(prepared.session);
@@ -814,7 +865,7 @@ async fn session(
                                         Ok(Action::Cancel) => { cancellation.cancel(); chat.stopping(); commands.status = Status::Working("Stopping"); },
                                         Ok(Action::Exit) => { exit_requested = true; cancellation.cancel(); commands.status = Status::Working("Stopping"); },
                                         Err(source) => { terminal_error = Some(source); cancellation.cancel(); continue; },
-                                        Ok(Action::SelectAliasChoice { .. }) => {
+                                        Ok(Action::SelectModel(_)) => {
                                             let notice = if switching_allowed(attachment, chat).await {
                                                 "Cancel this turn to change the model."
                                             } else {
@@ -823,10 +874,15 @@ async fn session(
                                             chat.input_notice(notice);
                                             dirty = true;
                                         }
+                                        Ok(Action::SetSpeed(_)) => {
+                                            chat.input_notice(SPEED_BUSY_NOTICE);
+                                            dirty = true;
+                                        }
                                         Ok(Action::Command(command)) => {
                                             let mut words = command.split_whitespace();
                                             match (words.next(), words.next(), words.next(), words.next()) {
-                                                (Some("/model"), _, _, None) => {
+                                                (Some("/speed"), None, _, _) => chat.input_notice(SPEED_BUSY_NOTICE),
+                                                (Some("/model"), _, _, None) | (Some("/models"), Some(_), _, None) => {
                                                     let notice = if switching_allowed(attachment, chat).await {
                                                         "Cancel this turn to change the model."
                                                     } else {
@@ -872,7 +928,7 @@ async fn session(
                             match keyboard(chat, commands, &mut dirty)? {
                                 Action::Exit => return Ok(()),
                                 Action::Cancel | Action::Retry | Action::None | Action::Redraw => {},
-                                Action::Command(_) | Action::SelectAliasChoice { .. } => chat.input_notice("Turn finishing. Try the command again after it settles."),
+                                Action::Command(_) | Action::SelectModel(_) | Action::SetSpeed(_) => chat.input_notice("Turn finishing. Try the command again after it settles."),
                                 Action::Submit(_) | Action::Steer(_) | Action::CycleAlias | Action::CycleAliasPrevious => unreachable!("stopping composer cannot submit or change aliases"),
                                 Action::Copy(_) | Action::Paste => unreachable!("keyboard handles clipboard access"),
                             }
@@ -1242,6 +1298,7 @@ struct PreparedSwitch {
     selected: String,
     model_label: String,
     thinking_level: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
     relocated: bool,
 }
 
@@ -1281,12 +1338,7 @@ async fn resolve_selection(
     selection: config::Selection,
 ) -> Result<config::Configuration, config::ConfigError> {
     tokio::task::spawn_blocking(move || {
-        let configuration = config::load_selection(
-            selection.alias,
-            selection.model,
-            selection.thinking,
-            selection.choice,
-        )?;
+        let configuration = config::load_profile(selection)?;
         if let Err(error) = config::remember_selection(&configuration) {
             tracing::warn!(%error, "cannot remember model selection");
         }
@@ -1335,6 +1387,9 @@ async fn prepare_resume(
     let thinking_level = configuration
         .as_ref()
         .and_then(|configuration| configuration.thinking_level);
+    let speed = configuration
+        .as_ref()
+        .and_then(|configuration| configuration.speed);
     let model_label = configuration
         .as_ref()
         .map(configuration_label)
@@ -1356,6 +1411,7 @@ async fn prepare_resume(
         selected,
         model_label,
         thinking_level,
+        speed,
         relocated,
     })
 }
@@ -1366,6 +1422,7 @@ fn show_configuration(chat: &mut Chat, directory: &str, configuration: &config::
         directory,
         &configuration_label(configuration),
         configuration.thinking_level,
+        configuration.speed,
     );
 }
 
@@ -1375,10 +1432,12 @@ fn show_selection(
     directory: &str,
     selected: &str,
     thinking_level: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
 ) {
     let thinking = thinking_level.map(|level| dialog::thinking_label(Some(level)));
     chat.set_context(directory, selected);
     chat.set_thinking(thinking.as_deref());
+    chat.set_speed(speed);
 }
 
 async fn show_pinned_selection(
@@ -1395,6 +1454,7 @@ async fn show_pinned_selection(
                 model_selection_label(&effective.provider, &effective.alias, &effective.model);
             chat.set_context(directory, &label);
             chat.set_thinking(effective.thinking_level.as_deref());
+            chat.set_speed(effective.speed);
         }
         Ok(StoredSessionSettings::Unconfigured) => {}
         Err(error) => chat.input_notice(&error.to_string()),
@@ -1482,6 +1542,9 @@ fn keyboard(chat: &mut Chat, commands: &mut Commands, dirty: &mut bool) -> io::R
         }
         if let Some(dialog) = &mut commands.dialog {
             *dirty = true;
+            if matches!(event, Event::Resize(..)) {
+                return Ok(Action::Redraw);
+            }
             if commands.save.is_none() {
                 let action = dialog.input(event);
                 let action = commands.handle(action);
@@ -1532,7 +1595,8 @@ fn keyboard(chat: &mut Chat, commands: &mut Commands, dirty: &mut bool) -> io::R
             action @ (Action::Submit(_)
             | Action::Steer(_)
             | Action::Command(_)
-            | Action::SelectAliasChoice { .. }
+            | Action::SelectModel(_)
+            | Action::SetSpeed(_)
             | Action::CycleAlias
             | Action::CycleAliasPrevious
             | Action::Cancel
@@ -1682,6 +1746,7 @@ impl ComposerStatus {
             self.session = session;
             self.usage_next = None;
             chat.set_usage(None, None);
+            chat.set_service_status(None, false);
             changed = true;
         }
         if self
@@ -1714,16 +1779,24 @@ impl ComposerStatus {
                 Ok((pricing, result)) => {
                     self.pricing = Some(pricing);
                     match result {
-                        Ok(usage) => chat.set_usage(usage.cache_hit_percent, usage.approximate_usd),
+                        Ok(usage) => {
+                            chat.set_usage(usage.cache_hit_percent, usage.approximate_usd);
+                            chat.set_service_status(
+                                usage.last_service.as_deref(),
+                                usage.unpriced_service,
+                            );
+                        }
                         Err(error) => {
                             tracing::debug!(%error, "composer usage unavailable");
                             chat.set_usage(None, None);
+                            chat.set_service_status(None, false);
                         }
                     }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "composer usage worker failed");
                     chat.set_usage(None, None);
+                    chat.set_service_status(None, false);
                 }
             }
             changed = true;
@@ -1976,8 +2049,13 @@ impl Commands {
                     Ok(Saved::Link)
                 }));
             }
-            _ => chat
-                .input_notice("Unknown command. Use /login, /logout, /models, /aliases or /mcp."),
+            ["speed", ..] => chat.input_notice("Use /speed without arguments to choose a speed."),
+            [verb @ ("model" | "models"), ..] => {
+                chat.input_notice(&format!("Use /{verb} [NAME or provider/model] [LEVEL]."))
+            }
+            _ => chat.input_notice(
+                "Unknown command. Use /login, /logout, /models, /speed, /aliases or /mcp.",
+            ),
         }
     }
 
@@ -2131,16 +2209,28 @@ impl Commands {
             }
             dialog::Action::SelectAliasChoice { alias, choice } => {
                 self.dialog = None;
-                return Action::SelectAliasChoice { alias, choice };
-            }
-            dialog::Action::SelectModel { model, thinking } => {
-                self.dialog = None;
-                return Action::Command(match thinking {
-                    Some(level) => {
-                        format!("/model {model} {}", dialog::thinking_label(Some(level)))
-                    }
-                    None => format!("/model {model}"),
+                return Action::SelectModel(config::Selection {
+                    alias: Some(alias),
+                    choice: Some(choice),
+                    ..Default::default()
                 });
+            }
+            dialog::Action::SelectModel {
+                model,
+                thinking,
+                speed,
+            } => {
+                self.dialog = None;
+                return Action::SelectModel(config::Selection {
+                    model: Some(model),
+                    thinking,
+                    speed,
+                    ..Default::default()
+                });
+            }
+            dialog::Action::SetSpeed(speed) => {
+                self.dialog = None;
+                return Action::SetSpeed(speed);
             }
             dialog::Action::SaveAliasChoices {
                 name,

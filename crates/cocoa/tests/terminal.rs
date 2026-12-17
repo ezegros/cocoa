@@ -1369,6 +1369,9 @@ fn slash_commands_run_while_a_turn_is_active() -> io::Result<()> {
     session.wait_text("not installer-managed")?;
     assert_eq!(server.requests()?.len(), 1, "updater contacted the model");
     capture_session_view(&mut session, "update-during-turn")?;
+    session.command("/speed")?;
+    session.wait_text("Change speed after the current turn settles.")?;
+    assert!(!session.contains("Session speed"));
     session.command("/model")?;
     session.wait_text("Alias and model are fixed for this session.")?;
     assert!(
@@ -1932,6 +1935,16 @@ fn model_commands_pick_catalogue_and_manual_models_without_saving() -> io::Resul
     let before = fs::read(&path)?;
     let mut session = Terminal::spawn(&home, &[], 100, 28, None)?;
     session.wait_text(" medium ")?;
+    session.text("/spe")?;
+    session.wait_text("Change inference speed between turns")?;
+    session.key(b"\r\r")?;
+    session.wait_text("Choose startup speed in /models")?;
+    assert!(!session.contains("Session speed"));
+    for command in ["/model", "/models"] {
+        session.command(&format!("{command} openai/direct-model high fast"))?;
+        session.wait_text(&format!("Use {command} [NAME or provider/model] [LEVEL]."))?;
+        assert!(session.contains(" medium "));
+    }
     session.command("/model openai/direct-model")?;
     session.wait_text("direct-model")?;
     session.command("/model")?;
@@ -1967,7 +1980,17 @@ fn model_commands_pick_catalogue_and_manual_models_without_saving() -> io::Resul
     assert_eq!(fs::read(&path)?, before);
     session.command("first model prompt")?;
     session.wait_text("answer-1")?;
-    for command in ["/model", "/model openai/other-model", "/model medium"] {
+    session.command("/speed fast")?;
+    session.wait_text("Use /speed without arguments")?;
+    session.command("/speed")?;
+    session.wait_text("speed mode is unsupported for this provider, model or endpoint")?;
+    assert!(!session.contains("Session speed"));
+    for command in [
+        "/model",
+        "/models",
+        "/model openai/other-model",
+        "/model medium",
+    ] {
         session.command(command)?;
         session.wait_text("Alias and model are fixed for this session")?;
         assert!(!session.screen().contains("Select model"));
@@ -1985,6 +2008,7 @@ fn model_commands_pick_catalogue_and_manual_models_without_saving() -> io::Resul
             .ok_or_else(|| io::Error::other("missing request input"))?;
         for input in inputs.iter().filter(|input| input["role"] == "user") {
             assert!(!input.to_string().contains("/model"));
+            assert!(!input.to_string().contains("/speed"));
         }
     }
     assert!(requests[1].body.to_string().contains("first model prompt"));

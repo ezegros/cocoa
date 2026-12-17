@@ -118,16 +118,9 @@ async fn execute(
     export_path: Option<PathBuf>,
     cancellation: CancellationToken,
 ) -> Result<(), ExecError> {
-    let configuration = tokio::task::spawn_blocking(move || {
-        config::load_selection(
-            selection.alias,
-            selection.model,
-            selection.thinking,
-            selection.choice,
-        )
-    })
-    .await
-    .map_err(|_| config::ConfigError::Worker)??;
+    let configuration = tokio::task::spawn_blocking(move || config::load_profile(selection))
+        .await
+        .map_err(|_| config::ConfigError::Worker)??;
     let input = instruction_text(
         instruction,
         configuration.engine.limits().input_bytes,

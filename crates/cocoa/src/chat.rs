@@ -71,13 +71,14 @@ const THEME_COMMANDS: [(&str, Theme); 4] = [
     ("/theme terminal-native", Theme::TerminalNative),
 ];
 
-const SLASH_COMMANDS: [&str; 13] = [
+const SLASH_COMMANDS: [&str; 14] = [
     "/login",
     "/logout",
     "/aliases",
     "/usage",
     "/mcp",
     "/models",
+    "/speed",
     "/copy",
     "/new",
     "/resume",
@@ -130,11 +131,10 @@ pub enum Action {
     Steer(UserInput),
     /// Execute a local slash command without adding it to model history.
     Command(String),
-    /// Select a saved regular choice without changing its effort or fallback list.
-    SelectAliasChoice {
-        alias: String,
-        choice: usize,
-    },
+    /// Apply the selected startup alias entry or direct model profile.
+    SelectModel(crate::config::Selection),
+    /// Request a speed change for the existing session, between turns only.
+    SetSpeed(Option<cocoa_llm::SpeedMode>),
     /// Request the next regular model choice in the selected alias.
     /// The host rejects changes to an existing session.
     CycleAlias,
@@ -224,6 +224,9 @@ pub struct Chat {
     directory: String,
     alias: String,
     thinking: Option<String>,
+    speed: Option<cocoa_llm::SpeedMode>,
+    last_service: Option<String>,
+    unpriced_service: bool,
     branch: Option<String>,
     changes: Option<(u64, u64)>,
     cache_hit_rate: Option<f64>,
@@ -289,6 +292,9 @@ impl Chat {
             directory: String::from("."),
             alias: String::new(),
             thinking: None,
+            speed: None,
+            last_service: None,
+            unpriced_service: false,
             branch: None,
             changes: None,
             cache_hit_rate: None,
@@ -348,6 +354,17 @@ impl Chat {
         self.thinking = thinking
             .map(|thinking| display_label(thinking, 16))
             .filter(|thinking| !thinking.is_empty());
+    }
+
+    /// Show the requested acceleration for subsequent requests.
+    pub fn set_speed(&mut self, speed: Option<cocoa_llm::SpeedMode>) {
+        self.speed = speed;
+    }
+
+    /// Show the last completed request's service separately from the active selection.
+    pub fn set_service_status(&mut self, status: Option<&str>, unpriced: bool) {
+        self.last_service = status.map(|status| display_label(status, 64));
+        self.unpriced_service = unpriced;
     }
 
     /// Set Git labels without doing I/O. Missing changes mean unknown, not clean.
@@ -1524,6 +1541,17 @@ impl Chat {
         block = block.title_top(title.style(Style::new().fg(status_color)));
         if !self.alias.is_empty() {
             let mut label = self.alias.clone();
+            if let Some(speed) = self.speed {
+                let speed = speed.as_str();
+                let suffixed = format!("{label} · {speed}");
+                if title_width + Line::from(suffixed.as_str()).width() + 4
+                    <= usize::from(area.width)
+                {
+                    label = suffixed;
+                } else {
+                    label = speed.into();
+                }
+            }
             if let Some(thinking) = &self.thinking {
                 let suffixed = format!("{label} {thinking}");
                 if title_width + Line::from(suffixed.as_str()).width() + 4
@@ -1558,8 +1586,26 @@ impl Chat {
             Line::default()
         };
         let workspace_width = usize::from(area.width).saturating_sub(hint.width() + 4);
-        let directory = self.workspace_title(workspace_width);
-        if directory.width() > 0 {
+        let service = match (&self.last_service, self.unpriced_service) {
+            (Some(service), true) => format!("Last: {service} · Cost n/a"),
+            (Some(service), false) => format!("Last: {service}"),
+            (None, true) => "Cost unavailable".into(),
+            (None, false) => String::new(),
+        };
+        if !service.is_empty() {
+            let service = if Line::from(service.as_str()).width() > workspace_width
+                && self.unpriced_service
+            {
+                self.last_service.as_deref().unwrap_or("Cost n/a")
+            } else {
+                &service
+            };
+            block = block.title_bottom(
+                Line::styled(format!(" {service} "), Style::new().fg(palette.muted))
+                    .right_aligned(),
+            );
+        } else {
+            let directory = self.workspace_title(workspace_width);
             block = block.title_bottom(
                 directory
                     .style(Style::new().fg(palette.muted))
@@ -2454,6 +2500,7 @@ impl Chat {
                         "/usage" => "Manage ChatGPT usage",
                         "/model" => "Select a model for this session",
                         "/models" => "Select an alias or provider model",
+                        "/speed" => "Change inference speed between turns",
                         "/aliases" => "Edit alias model choices and priorities",
                         "/theme" => "Select a theme",
                         "/update" => "Update Cocoa or pin a release",

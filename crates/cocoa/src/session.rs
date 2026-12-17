@@ -26,6 +26,8 @@ pub(crate) struct Session {
     pub input_bytes: usize,
     pub message_steering: bool,
     pub mcp: cocoa::mcp::McpManager,
+    pub provider: Arc<startup_model::StartupModel>,
+    pub remembered: config::RememberedSelection,
     agents: AgentManager,
     environment: Arc<ProjectEnvironment>,
     shutdown_timeout: Duration,
@@ -76,6 +78,7 @@ impl Session {
         }
         let store = attachment
             .root_store_with_settings(configuration.store, configuration.effective_settings()?)?;
+        let remembered = config::RememberedSelection::from(&configuration);
         let mcp = match mcp {
             Some(mcp) => mcp,
             None => config::mcp_manager()?,
@@ -96,7 +99,7 @@ impl Session {
             .engine
             .compaction()
             .ok_or(config::ConfigError::Bounds)?;
-        let provider = Arc::new(startup_model::StartupModel::new(
+        let mut provider = startup_model::StartupModel::new(
             configuration
                 .candidates
                 .get(&alias)
@@ -105,7 +108,11 @@ impl Session {
             &session_id,
             compaction.request_bytes,
             Some(store.clone()),
-        )?);
+        )?;
+        if resumed {
+            provider.restore_speed(configuration.speed)?;
+        }
+        let provider = Arc::new(provider);
         let input_bytes = configuration.engine.limits().input_bytes;
         let shutdown_timeout = configuration.engine.limits().shutdown_timeout;
         let (events, _) = EventPublisher::channel(64, 4096).map_err(CommandError::Events)?;
@@ -186,7 +193,7 @@ impl Session {
             .await
             .map_err(CommandError::Executor)?;
             let adapters = EngineAdapters {
-                model: provider,
+                model: provider.clone(),
                 executor: Box::new(executor),
                 capabilities,
                 context: agents.bind_context(environment.clone()),
@@ -218,6 +225,8 @@ impl Session {
         Ok(Self {
             engine,
             events,
+            provider,
+            remembered,
             agent_updates: agents.subscribe(),
             input_bytes,
             message_steering: configuration.message_steering,

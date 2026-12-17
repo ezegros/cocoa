@@ -426,6 +426,7 @@ fn catalogue_alias(kind: ProviderKind, credential_source: CredentialSource) -> R
         model_limits: ModelLimits::default(),
         api_key: None,
         thinking_level: None,
+        speed: None,
         reasoning_summary: false,
         credential_source,
     }

@@ -1,7 +1,7 @@
 //! Remembered startup selection stays separate from user configuration.
 
 use cocoa::config::{self, ConfigError, Selection, SelectorPreferences};
-use cocoa_llm::ThinkingLevel;
+use cocoa_llm::{SpeedMode, ThinkingLevel};
 use serde_json::json;
 use std::{error::Error, fs, process::Command};
 
@@ -12,7 +12,7 @@ fn agent_model_selection_inherits_active_profile() -> Result<(), Box<dyn Error>>
     use cocoa_llm::{ModelLimits, ProviderKind};
     use std::collections::BTreeMap;
 
-    let caller = ResolvedAlias {
+    let mut caller = ResolvedAlias {
         kind: ProviderKind::OpenAi,
         endpoint: "https://api.openai.com/v1/responses".into(),
         model: "caller-active".into(),
@@ -22,6 +22,7 @@ fn agent_model_selection_inherits_active_profile() -> Result<(), Box<dyn Error>>
         },
         api_key: Some("test-key".into()),
         thinking_level: Some(ThinkingLevel::High),
+        speed: None,
         reasoning_summary: false,
         credential_source: CredentialSource::Saved,
     };
@@ -117,6 +118,33 @@ fn agent_model_selection_inherits_active_profile() -> Result<(), Box<dyn Error>>
         &cross_provider[0].credential_source,
         CredentialSource::Environment { reference } if reference == "OPENROUTER_API_KEY"
     ));
+
+    caller.model = "gpt-6.2-sol".into();
+    caller.speed = Some(SpeedMode::Ultrafast);
+    let inherited = config::agent_candidates(caller.clone(), &aliases, &AgentSelection::default())?;
+    assert_eq!(inherited[0].speed, Some(SpeedMode::Ultrafast));
+    let explicit = config::agent_candidates(
+        caller.clone(),
+        &aliases,
+        &AgentSelection {
+            alias: Some("worker".into()),
+            ..AgentSelection::default()
+        },
+    )?;
+    assert_eq!(explicit[0].speed, None);
+    for model in ["gpt-5.4", "openrouter/meta-llama/Llama"] {
+        assert!(matches!(
+            config::agent_candidates(
+                caller.clone(),
+                &other_aliases,
+                &AgentSelection {
+                    model: Some(model.into()),
+                    ..AgentSelection::default()
+                }
+            ),
+            Err(ConfigError::UnsupportedSpeed)
+        ));
+    }
 
     for model in ["", "openai/", "unknown/model", "bad\nmodel"] {
         assert!(
@@ -326,6 +354,21 @@ fn remembered_selection_child() -> Result<(), Box<dyn Error>> {
     let restored = config::load(None)?;
     assert_eq!(restored.model, "direct");
     assert_eq!(restored.thinking_level, Some(ThinkingLevel::High));
+    assert_eq!(restored.speed, None);
+    let accelerated = config::load_profile(Selection {
+        model: Some("openai/gpt-6.2-sol".into()),
+        thinking: Some(ThinkingLevel::High),
+        speed: Some(SpeedMode::Ultrafast),
+        ..Selection::default()
+    })?;
+    config::remember_selection(&accelerated)?;
+    assert_eq!(config::load(None)?.speed, Some(SpeedMode::Ultrafast));
+    let mut remembered = config::RememberedSelection::from(&accelerated);
+    remembered.set_direct_speed(None)?;
+    let cleared = config::load(None)?;
+    assert_eq!(cleared.speed, None);
+    assert_eq!(cleared.model, "gpt-6.2-sol");
+    assert_eq!(cleared.thinking_level, Some(ThinkingLevel::High));
     assert_eq!(fs::read(&settings_path)?, settings_original);
     settings["input_bytes"] = json!(0);
     fs::write(&settings_path, serde_json::to_vec(&settings)?)?;
@@ -438,6 +481,35 @@ fn remembered_selection_child() -> Result<(), Box<dyn Error>> {
         ));
         assert_eq!(fs::read(&state_path)?, invalid);
     }
+
+    settings["providers"] = json!({"openai":{}});
+    settings["aliases"] = json!({"work":[
+        {"provider":"openai", "model":"gpt-6.2-sol", "effort":"high", "speed":"ultrafast"},
+        {"provider":"openai", "model":"gpt-6.2-sol", "effort":"high", "speed":"fast", "priority":1},
+        {"provider":"openai", "model":"gpt-6.2-sol", "effort":"high", "speed":"fast", "reasoning_summary":true, "priority":2}
+    ]});
+    fs::write(&settings_path, serde_json::to_vec(&settings)?)?;
+    let selected = config::load_selection(Some("work".into()), None, None, Some(1))?;
+    assert_eq!(selected.speed, Some(SpeedMode::Fast));
+    let mut saved = selected.effective_settings()?;
+    saved.speed = None;
+    let resumed = config::resume_configuration(&saved)?;
+    config::remember_selection(&resumed)?;
+    let remembered: serde_json::Value = serde_json::from_slice(&fs::read(&state_path)?)?;
+    assert_eq!(remembered["selection"]["choice"], 1);
+    assert_eq!(resumed.speed, None);
+    settings["aliases"]["work"][0]["reasoning_summary"] = json!(true);
+    settings["aliases"]["work"][1]["speed"] = json!(null);
+    fs::write(&settings_path, serde_json::to_vec(&settings)?)?;
+    saved.speed = Some(SpeedMode::Ultrafast);
+    let resumed = config::resume_configuration(&saved)?;
+    assert_eq!(resumed.speed, Some(SpeedMode::Ultrafast));
+    assert!(!resumed.reasoning_summary);
+    assert_eq!(resumed.aliases["work"].speed, Some(SpeedMode::Fast));
+    assert_eq!(
+        config::load_selection(Some("work".into()), None, None, Some(1))?.speed,
+        None
+    );
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use crate::{
 };
 use cocoa::mcp::presets::{PRESETS, Preset};
 use cocoa::theme::Theme;
-use cocoa_llm::{ProviderKind, ThinkingLevel};
+use cocoa_llm::{ProviderKind, SpeedMode, ThinkingLevel};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
     Frame,
@@ -510,7 +510,9 @@ pub(crate) enum Action {
     SelectModel {
         model: String,
         thinking: Option<ThinkingLevel>,
+        speed: Option<SpeedMode>,
     },
+    SetSpeed(Option<SpeedMode>),
     SelectAliasChoice {
         alias: String,
         choice: usize,
@@ -554,6 +556,7 @@ struct ModelSelection {
     key: String,
     model: Model,
     thinking: Option<ThinkingLevel>,
+    speed: Option<SpeedMode>,
 }
 
 enum Page {
@@ -607,6 +610,9 @@ enum Page {
         entry: Alias,
     },
     ModelPicker,
+    Speed {
+        modes: &'static [SpeedMode],
+    },
     Aliases,
     Name,
     Models {
@@ -642,6 +648,8 @@ pub(crate) struct Dialog {
     preferences_error: Option<String>,
     connected_providers: Vec<ProviderKind>,
     thinking_choices: BTreeMap<String, Option<ThinkingLevel>>,
+    speed_choices: BTreeMap<String, Option<SpeedMode>>,
+    acceleration_providers: Vec<ProviderKind>,
     alias_choices: BTreeMap<String, usize>,
     accounts: Vec<cocoa_oauth::Account>,
     servers: Vec<cocoa::mcp::ServerView>,
@@ -713,6 +721,10 @@ impl Dialog {
             Ok(aliases) => dialog.aliases = aliases,
             Err(error) => dialog.status = error.to_string(),
         }
+        match config::acceleration_providers() {
+            Ok(providers) => dialog.acceleration_providers = providers,
+            Err(error) => dialog.status = error.to_string(),
+        }
         match config::selector_preferences() {
             Ok(preferences) => dialog.preferences = preferences,
             Err(error) => {
@@ -742,6 +754,19 @@ impl Dialog {
         };
         dialog.normalize_model_focus(FocusDirection::Forward);
         dialog
+    }
+
+    pub fn speed_picker(profile: &config::ResolvedAlias) -> Option<Self> {
+        let modes = cocoa_llm::speed_modes(profile.kind, &profile.model, &profile.endpoint);
+        if modes.is_empty() {
+            return None;
+        }
+        let mut dialog = Self::new(Page::Speed { modes });
+        dialog.selected = profile
+            .speed
+            .and_then(|speed| modes.iter().position(|mode| *mode == speed))
+            .map_or(0, |index| index + 1);
+        Some(dialog)
     }
 
     pub fn alias_choices_saved(&mut self) {
@@ -1030,7 +1055,7 @@ impl Dialog {
                 Page::Models {
                     target: ModelTarget::Choice,
                 } => Page::AliasEntries,
-                Page::ModelPicker => return Action::Close,
+                Page::ModelPicker | Page::Speed { .. } => return Action::Close,
                 Page::Name | Page::AliasEntries => {
                     if self
                         .aliases
@@ -1053,6 +1078,7 @@ impl Dialog {
             self.query_overflow = false;
             self.selected = 0;
             self.thinking_choices.clear();
+            self.speed_choices.clear();
             self.status.clear();
             return Action::None;
         }
@@ -1073,6 +1099,26 @@ impl Dialog {
                 });
                 return Action::None;
             }
+        }
+        if key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+            && self.model_speed_visible()
+            && let Some(selection) = self.model_selection()
+        {
+            let modes = self.speed_modes(&selection.model);
+            if !modes.is_empty() {
+                let next = selection.speed.map_or_else(
+                    || modes.first().copied(),
+                    |speed| {
+                        modes
+                            .iter()
+                            .position(|mode| *mode == speed)
+                            .and_then(|index| modes.get(index + 1).copied())
+                    },
+                );
+                self.speed_choices.insert(selection.key, next);
+            }
+            return Action::None;
         }
         let code = match (key.code, key.modifiers) {
             (KeyCode::Char('n'), KeyModifiers::CONTROL) => KeyCode::Down,
@@ -1208,6 +1254,7 @@ impl Dialog {
             Page::AliasEntry => format!("{} › Edit model", self.editing_alias),
             Page::Priority { .. } => format!("{} › Priority", self.editing_alias),
             Page::ModelPicker => "Models · Aliases".into(),
+            Page::Speed { .. } => "Session speed".into(),
             Page::Aliases => "Aliases".into(),
             Page::Name => "Create an alias".into(),
             Page::Models {
@@ -1289,6 +1336,8 @@ impl Dialog {
             Page::ModelPicker if inner.width < 36 => "Saved effort is fixed.",
             Page::ModelPicker if inner.width < 56 => "Saved effort · session only",
             Page::ModelPicker => "Session only · saved effort levels stay unchanged.",
+            Page::Speed { .. } if inner.width < 40 => "Premium rate · access unknown",
+            Page::Speed { .. } => "Premium pricing. Account access unknown.",
             Page::Thinking { model, .. }
                 if matches!(model.efforts, Some(Efforts::ModelsDev(_))) =>
             {
@@ -1318,11 +1367,14 @@ impl Dialog {
         } else {
             self.query.clone()
         };
-        let inline_selection =
-            height >= 9 && matches!(self.page, Page::ModelPicker | Page::Models { .. });
-        let compact_models = inline_selection && height < 14;
+        let model_browser = matches!(self.page, Page::ModelPicker | Page::Models { .. });
+        let inline_selection = model_browser && height >= 9;
+        let compact_models = model_browser && height < 14;
+        let compact_speed = matches!(self.page, Page::Speed { .. }) && height < 10;
         let lines = {
             let input = match &self.page {
+                Page::Speed { .. } if compact_speed => subtitle.into(),
+                Page::Speed { .. } => "Model and effort stay fixed.".into(),
                 Page::AliasEntries | Page::ModelPicker if text.is_empty() => "/ Filter".into(),
                 Page::AliasEntries | Page::ModelPicker => {
                     format!("/ {text}")
@@ -1379,6 +1431,9 @@ impl Dialog {
                     .unwrap_or_default(),
                 Page::Models {
                     target: ModelTarget::Session,
+                } if inner.width < 40 => "Session only".into(),
+                Page::Models {
+                    target: ModelTarget::Session,
                 } if self.model_selection().is_some_and(|selection| {
                     selection.model.efforts.is_none() && thinking_levels(&selection.model).len() > 1
                 }) =>
@@ -1420,10 +1475,10 @@ impl Dialog {
                 lines.push(Line::default());
             }
             lines.push(Line::from(Span::styled(input, Style::default().fg(muted))));
-            if height >= 7 && !compact_models {
+            if height >= 7 && !compact_models && !compact_speed {
                 lines.push(Line::default());
             }
-            if !compact_models {
+            if !compact_models && !compact_speed {
                 lines.push(Line::from(Span::styled(
                     context,
                     Style::default().fg(muted),
@@ -1643,13 +1698,17 @@ impl Dialog {
                     frame.render_widget(Paragraph::new(prefix).style(Style::new().fg(muted)), row);
                     frame.render_widget(
                         Paragraph::new(format!(
-                            "{} · {}",
+                            "{} · {}{}",
                             if inner.width < 56 {
                                 entry.model.clone()
                             } else {
                                 format!("{}/{}", entry.provider, entry.model)
                             },
-                            thinking_label(entry.thinking_level)
+                            thinking_label(entry.thinking_level),
+                            entry.speed.map_or_else(String::new, |speed| format!(
+                                " · {}",
+                                speed_label(Some(speed))
+                            ))
                         ))
                         .style(theme.selection_style().add_modifier(Modifier::BOLD)),
                         Rect::new(
@@ -1741,8 +1800,36 @@ impl Dialog {
                 ),
             );
         }
+        let model_speed = self
+            .model_selection()
+            .filter(|selection| !self.speed_modes(&selection.model).is_empty());
+        if self.model_speed_visible()
+            && let Some(selection) = &model_speed
+        {
+            let speed = speed_label(selection.speed);
+            let label = if inner.width < 30 {
+                format!("Tab: {speed} premium")
+            } else if inner.width < 56 {
+                format!("Tab speed: {speed} · premium")
+            } else {
+                format!("Tab speed: {speed} · premium pricing, access unknown")
+            };
+            frame.render_widget(
+                Paragraph::new(label).style(Style::new().fg(muted)),
+                Rect::new(inner.x, self.area.bottom() - 3, inner.width, 1),
+            );
+        }
         if height >= 6 {
             let hint = match self.page {
+                Page::Models { .. } | Page::Thinking { .. }
+                    if self.status.is_empty()
+                        && !self.model_speed_visible()
+                        && model_speed
+                            .as_ref()
+                            .is_some_and(|selection| selection.speed.is_some()) =>
+                {
+                    "Resize for speed"
+                }
                 Page::ModelPicker if inner.width < 36 => "↑↓ alias · ←→ model",
                 Page::ModelPicker if inner.width < 56 => "↑↓ alias · ←→ model · Enter · Esc",
                 Page::ModelPicker => {
@@ -1754,6 +1841,7 @@ impl Dialog {
                     "↑↓ model · ←→ effort · Ctrl+Space pin · Alt+↑↓ order · Enter · Esc"
                 }
                 Page::AliasEntry | Page::AliasEntries => "↑↓ select · Enter choose · Esc back",
+                Page::Speed { .. } => "↑↓ select · Enter apply · Esc",
                 Page::Priority { .. } => "Enter save · Ctrl+U clear · Esc back",
                 Page::Accounts
                 | Page::Aliases
@@ -1827,6 +1915,8 @@ impl Dialog {
             preferences_error: None,
             connected_providers: Vec::new(),
             thinking_choices: BTreeMap::new(),
+            speed_choices: BTreeMap::new(),
+            acceleration_providers: Vec::new(),
             alias_choices: BTreeMap::new(),
             accounts: Vec::new(),
             servers: Vec::new(),
@@ -1877,6 +1967,13 @@ impl Dialog {
     fn choose(&mut self) -> Action {
         if self.query_overflow {
             self.status = "Input exceeds 256 bytes. Ctrl+U clears it; Esc cancels.".into();
+            return Action::None;
+        }
+        if !self.model_speed_visible()
+            && self
+                .model_selection()
+                .is_some_and(|selection| selection.speed.is_some())
+        {
             return Action::None;
         }
         let rows = self.rows();
@@ -2130,6 +2227,16 @@ impl Dialog {
                     target: ModelTarget::Session,
                 };
             }
+            Page::Speed { modes } => {
+                if self.rows_area.height == 0 || self.rows_area.width < 12 {
+                    return Action::None;
+                }
+                return Action::SetSpeed(
+                    self.selected
+                        .checked_sub(1)
+                        .and_then(|index| modes.get(index).copied()),
+                );
+            }
             Page::SetupModels { provider } => {
                 let provider = *provider;
                 let choices = self.setup_models(provider);
@@ -2137,6 +2244,7 @@ impl Dialog {
                     return Action::SelectModel {
                         model: format!("{provider}/{}", model.id),
                         thinking: None,
+                        speed: None,
                     };
                 }
                 match row.as_deref() {
@@ -2153,6 +2261,7 @@ impl Dialog {
                 return Action::SelectModel {
                     model: format!("{provider}/{}", self.query.trim()),
                     thinking: None,
+                    speed: None,
                 };
             }
             Page::Aliases => {
@@ -2197,7 +2306,12 @@ impl Dialog {
                     return Action::None;
                 }
                 if let Some(selection) = self.model_selection() {
-                    return self.select_model(target.clone(), selection.model, selection.thinking);
+                    return self.select_model(
+                        target.clone(),
+                        selection.model,
+                        selection.thinking,
+                        selection.speed,
+                    );
                 } else if let Some(provider) = self
                     .connected_providers
                     .get(selected.saturating_sub(self.model_rows().len()))
@@ -2226,10 +2340,15 @@ impl Dialog {
                 };
             }
             Page::Thinking { target, model } => {
-                let Some(thinking) = self.levels().get(self.selected).copied() else {
+                let Some(selection) = self.model_selection() else {
                     return Action::None;
                 };
-                return self.select_model(target.clone(), model.clone(), thinking);
+                return self.select_model(
+                    target.clone(),
+                    model.clone(),
+                    selection.thinking,
+                    selection.speed,
+                );
             }
             Page::Providers { login } => {
                 if let Some(provider) = row.and_then(|name| name.parse::<ProviderKind>().ok()) {
@@ -2282,6 +2401,7 @@ impl Dialog {
         }
         self.query.clear();
         self.thinking_choices.clear();
+        self.speed_choices.clear();
         self.selected = self.saved_selection().unwrap_or(0);
         self.status.clear();
         Action::None
@@ -2292,6 +2412,7 @@ impl Dialog {
         target: ModelTarget,
         model: Model,
         thinking: Option<ThinkingLevel>,
+        speed: Option<SpeedMode>,
     ) -> Action {
         match target {
             ModelTarget::Session => {
@@ -2302,6 +2423,7 @@ impl Dialog {
                 Action::SelectModel {
                     model: key,
                     thinking,
+                    speed,
                 }
             }
             ModelTarget::Choice => {
@@ -2311,6 +2433,7 @@ impl Dialog {
                 entry.provider = model.provider.to_string();
                 entry.model = model.id;
                 entry.thinking_level = thinking;
+                entry.speed = speed;
                 self.query = entry.priority.to_string();
                 self.page = Page::Priority { entry };
                 self.selected = 0;
@@ -2726,43 +2849,62 @@ impl Dialog {
         }
     }
 
+    fn model_speed_visible(&self) -> bool {
+        self.area.height >= 9 && self.area.width >= 26 && self.status.is_empty()
+    }
+
     fn model_selection(&self) -> Option<ModelSelection> {
-        let mut selection = match &self.page {
+        let (target, model, manual_thinking) = match &self.page {
             Page::Models { target } => {
                 let model = match self.model_rows().get(self.selected)? {
                     ModelRow::Model(model) => model.clone(),
                     ModelRow::Heading(_) | ModelRow::Spacer => return None,
                 };
-                let saved = match target {
-                    ModelTarget::Choice => self.current_entry(),
-                    ModelTarget::Session => None,
-                };
-                let thinking = saved
-                    .filter(|saved| {
-                        saved.provider == model.provider.to_string() && saved.model == model.id
-                    })
-                    .and_then(|saved| saved.thinking_level);
-                ModelSelection {
-                    key: format!("{}/{}", model.provider, model.id),
-                    model,
-                    thinking,
-                }
+                (target, model, None)
             }
+            Page::Thinking { target, model } => (
+                target,
+                model.clone(),
+                Some(*self.levels().get(self.selected)?),
+            ),
             _ => return None,
         };
-        let levels = thinking_levels(&selection.model);
-        if let Some(thinking) = self.thinking_choices.get(&selection.key) {
-            selection.thinking = *thinking;
-        }
-        if !levels.contains(&selection.thinking) {
-            selection.thinking = None;
-        }
-        Some(selection)
+        let saved = self.current_entry().filter(|entry| {
+            matches!(target, ModelTarget::Choice)
+                && entry.provider == model.provider.to_string()
+                && entry.model == model.id
+        });
+        let key = format!("{}/{}", model.provider, model.id);
+        let speed = self
+            .speed_choices
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| saved.and_then(|entry| entry.speed))
+            .filter(|speed| self.speed_modes(&model).contains(speed));
+        let thinking = manual_thinking
+            .or_else(|| self.thinking_choices.get(&key).copied())
+            .unwrap_or_else(|| saved.and_then(|entry| entry.thinking_level))
+            .filter(|level| thinking_levels(&model).contains(&Some(*level)));
+        Some(ModelSelection {
+            key,
+            model,
+            thinking,
+            speed,
+        })
     }
 
     fn rows(&self) -> Vec<(String, String)> {
         let query = self.query.to_lowercase();
         match &self.page {
+            Page::Speed { modes } => {
+                std::iter::once(("Off".into(), "Leave speed to provider".into()))
+                    .chain(
+                        modes
+                            .iter()
+                            .map(|mode| (speed_label(Some(*mode)).into(), "Premium rate".into())),
+                    )
+                    .collect()
+            }
             Page::Mcp => {
                 let mut rows: Vec<_> = self
                     .servers
@@ -2915,14 +3057,18 @@ impl Dialog {
                         (
                             format!("{}/{}", entry.provider, entry.model),
                             format!(
-                                "{} {} · {}",
+                                "{} {} · {}{}",
                                 if entry.fallback_only {
                                     "fallback"
                                 } else {
                                     "priority"
                                 },
                                 entry.priority,
-                                thinking_label(entry.thinking_level)
+                                thinking_label(entry.thinking_level),
+                                entry.speed.map_or_else(String::new, |speed| format!(
+                                    " · {}",
+                                    speed_label(Some(speed))
+                                ))
                             ),
                         )
                     })
@@ -2932,7 +3078,7 @@ impl Dialog {
                 rows
             }
             Page::AliasEntry => vec![
-                ("Change model and effort".into(), String::new()),
+                ("Change model settings".into(), String::new()),
                 (
                     "Edit priority".into(),
                     self.current_entry()
@@ -3036,6 +3182,22 @@ impl Dialog {
             _ => Vec::new(),
         }
     }
+
+    fn speed_modes(&self, model: &Model) -> &'static [SpeedMode] {
+        if self.acceleration_providers.contains(&model.provider) {
+            cocoa_llm::speed_modes(model.provider, &model.id, model.provider.endpoint_default())
+        } else {
+            &[]
+        }
+    }
+}
+
+pub(crate) fn speed_label(speed: Option<SpeedMode>) -> &'static str {
+    match speed {
+        None => "Off",
+        Some(SpeedMode::Fast) => "Fast",
+        Some(SpeedMode::Ultrafast) => "Ultrafast",
+    }
 }
 
 pub(crate) fn thinking_label(level: Option<ThinkingLevel>) -> String {
@@ -3083,6 +3245,16 @@ fn thinking_levels(model: &Model) -> Vec<Option<ThinkingLevel>> {
     let mut levels = vec![None];
     let allowed: &[ThinkingLevel] = match model.provider {
         ProviderKind::Ollama => &[],
+        ProviderKind::Anthropic => {
+            return std::iter::once(None)
+                .chain(
+                    cocoa_llm::anthropic_efforts(&model.id)
+                        .iter()
+                        .copied()
+                        .map(Some),
+                )
+                .collect();
+        }
         ProviderKind::OpenCodeGo if model.efforts.is_none() => &[],
         ProviderKind::Baseten => &[
             ThinkingLevel::Minimal,

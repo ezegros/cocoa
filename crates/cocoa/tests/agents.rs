@@ -145,6 +145,7 @@ async fn durable_children_restore_exact_results_and_ownership_without_restarting
         endpoint: None,
         account: None,
         thinking_level: None,
+        speed: None,
         reasoning_summary: false,
         execution_version: 1,
         aliases: BTreeMap::from([(
@@ -155,6 +156,7 @@ async fn durable_children_restore_exact_results_and_ownership_without_restarting
                 endpoint: None,
                 account: None,
                 thinking_level: None,
+                speed: None,
                 reasoning_summary: false,
                 output_tokens: None,
                 context_tokens: None,

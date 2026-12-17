@@ -14,7 +14,7 @@ use cocoa_core::{
     engine::{EngineSettings, Limits},
     store::StoreLimits,
 };
-use cocoa_llm::{DECODER_BYTES, ModelLimits, ProviderKind, ThinkingLevel};
+use cocoa_llm::{DECODER_BYTES, ModelLimits, ProviderKind, SpeedMode, ThinkingLevel};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -25,6 +25,7 @@ pub struct Configuration {
     pub provider: ProviderKind,
     pub model: String,
     pub thinking_level: Option<ThinkingLevel>,
+    pub speed: Option<SpeedMode>,
     pub reasoning_summary: bool,
     pub endpoint: String,
     pub api_key: Option<SecretString>,
@@ -56,6 +57,7 @@ pub struct ResolvedAlias {
     pub model_limits: ModelLimits,
     pub api_key: Option<SecretString>,
     pub thinking_level: Option<ThinkingLevel>,
+    pub speed: Option<SpeedMode>,
     pub reasoning_summary: bool,
     pub credential_source: CredentialSource,
 }
@@ -102,6 +104,7 @@ impl Configuration {
             endpoint: root.endpoint,
             account: root.account,
             thinking_level: root.thinking_level,
+            speed: self.speed,
             reasoning_summary: root.reasoning_summary,
             execution_version: 1,
             aliases: self
@@ -160,6 +163,7 @@ impl Configuration {
         self.provider = alias.kind;
         self.model = alias.model.clone();
         self.thinking_level = alias.thinking_level;
+        self.speed = alias.speed;
         self.reasoning_summary = alias.reasoning_summary;
         self.endpoint = alias.endpoint.clone();
         self.api_key = alias.api_key.clone();
@@ -174,6 +178,13 @@ impl Configuration {
 pub fn resume_configuration(
     saved: &crate::persistence::EffectiveSessionSettings,
 ) -> Result<Configuration, ConfigError> {
+    let saved_alias = saved.aliases.get(&saved.alias);
+    let saved_context = saved_alias.and_then(|alias| alias.context_tokens);
+    let context_matches = |current| {
+        saved_context
+            .zip(current)
+            .is_none_or(|(before, current)| before == current)
+    };
     let mut configuration = if saved.alias.contains('/') && !aliases()?.contains_key(&saved.alias) {
         let thinking = saved
             .thinking_level
@@ -181,21 +192,35 @@ pub fn resume_configuration(
             .map(parse_thinking)
             .transpose()?
             .and_then(|choice| choice.0);
-        load_selection(None, Some(saved.alias.clone()), thinking, None)?
+        load_profile(Selection {
+            model: Some(saved.alias.clone()),
+            thinking,
+            speed: saved.speed,
+            ..Selection::default()
+        })?
     } else {
         let entries = aliases()?;
         let choice = entries.get(&saved.alias).and_then(|entries| {
-            entries.iter().position(|entry| {
+            let compatible = |entry: &Alias| {
                 !entry.fallback_only
                     && entry.provider == saved.provider
                     && entry.model == saved.model
+                    && entry.reasoning_summary == saved.reasoning_summary
+                    && context_matches(entry.context_tokens)
                     && entry
                         .thinking_level
                         .and_then(|level| serde_json::to_value(level).ok())
                         .as_ref()
                         .and_then(serde_json::Value::as_str)
                         == saved.thinking_level.as_deref()
-            })
+            };
+            let saved_speed = saved_alias.and_then(|alias| alias.speed);
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| compatible(entry))
+                .min_by_key(|(_, entry)| entry.speed != saved_speed)
+                .map(|(index, _)| index)
         });
         load_selection(Some(saved.alias.clone()), None, None, choice)?
     };
@@ -213,6 +238,7 @@ pub fn resume_configuration(
                     profile.thinking_level == saved.thinking_level
                         && profile.account == saved.account
                         && profile.reasoning_summary == saved.reasoning_summary
+                        && context_matches(profile.context_tokens)
                 })
         })
         .ok_or(ConfigError::SessionCompatibility)?;
@@ -221,8 +247,11 @@ pub fn resume_configuration(
     root_choices.clear();
     root_choices.push(root);
     configuration.select_candidate()?;
+    configuration.speed = saved.speed;
     for (name, alias) in &mut configuration.aliases {
         if let Some(saved) = saved.aliases.get(name) {
+            alias.speed = saved.speed;
+            validate_alias(alias)?;
             alias.model_limits.output_tokens = saved.output_tokens;
             alias.model_limits.context_tokens =
                 saved.context_tokens.or(alias.model_limits.context_tokens);
@@ -233,8 +262,12 @@ pub fn resume_configuration(
             && let Some(first) = choices.first_mut()
         {
             first.model_limits = selected.model_limits;
+            first.speed = selected.speed;
         }
     }
+    let mut active = configuration.aliases[&configuration.alias].clone();
+    active.speed = saved.speed;
+    validate_alias(&active)?;
     if !saved.can_resolve_limits_to(&configuration.effective_settings()?) {
         return Err(ConfigError::SessionCompatibility);
     }
@@ -261,6 +294,7 @@ pub fn agent_candidates(
     };
     if let Some(model) = &selection.model {
         let mut selected = candidates.first().ok_or(ConfigError::AliasChoices)?.clone();
+        let speed = selected.speed;
         let model = if model.contains('/') {
             let (provider, model) = direct_model(model)?;
             if selected.kind.to_string() != provider {
@@ -282,6 +316,7 @@ pub fn agent_candidates(
             selected.model_limits = ModelLimits::default();
         }
         selected.model = model;
+        selected.speed = speed;
         candidates = vec![selected];
     }
     if candidates.is_empty() {
@@ -322,6 +357,7 @@ impl ResolvedAlias {
                         .ok_or(ConfigError::Thinking)
                 })
                 .transpose()?,
+            speed: self.speed,
             reasoning_summary: self.reasoning_summary,
             output_tokens: self.model_limits.output_tokens,
             context_tokens: self.model_limits.context_tokens,
@@ -408,6 +444,9 @@ pub struct Arguments {
     /// Thinking level for a direct model selection; default omits it.
     #[arg(long, global = true, value_parser = parse_thinking, requires = "model", value_name = "LEVEL")]
     pub thinking: Option<ThinkingChoice>,
+    /// Request fast or ultrafast service on a supported direct model.
+    #[arg(long, global = true, value_parser = parse_speed, requires = "model")]
+    pub speed: Option<SpeedMode>,
     /// Session data directory; does not change configuration or credentials.
     #[arg(long, global = true, value_name = "DIRECTORY")]
     pub data_dir: Option<PathBuf>,
@@ -616,11 +655,13 @@ pub enum McpCommand {
 pub struct ThinkingChoice(pub Option<ThinkingLevel>);
 
 /// A configured alias or a direct `provider/model` selection.
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Selection {
     pub alias: Option<String>,
     pub model: Option<String>,
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedMode>,
     /// Original list index of a regular choice, or the highest-priority choice.
     pub choice: Option<usize>,
 }
@@ -771,6 +812,8 @@ pub struct Alias {
         skip_serializing_if = "Option::is_none"
     )]
     pub thinking_level: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedMode>,
     #[serde(default)]
     pub priority: u8,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -794,6 +837,7 @@ impl Alias {
             provider,
             model,
             thinking_level,
+            speed: None,
             priority,
             fallback_only: false,
             reasoning_summary: false,
@@ -810,6 +854,7 @@ pub struct ModelSelection {
     pub provider: String,
     pub model: String,
     pub thinking_level: Option<ThinkingLevel>,
+    pub speed: Option<SpeedMode>,
 }
 
 /// One suggested first-run alias. Persistence validates the complete configuration.
@@ -870,6 +915,12 @@ pub enum ConfigError {
     ModelSelection,
     #[error("thinking overrides require a direct provider/model selection, not a named model")]
     ThinkingSelection,
+    #[error("speed overrides require a direct provider/model selection, not a named model")]
+    SpeedSelection,
+    #[error("use fast or ultrafast")]
+    Speed,
+    #[error("speed mode is unsupported for this provider, model or endpoint")]
+    UnsupportedSpeed,
     #[error("reasoning_summary requires an OpenAI alias with a supporting model")]
     ReasoningSummary,
     #[error("a valid credential environment reference is required")]
@@ -941,16 +992,30 @@ pub fn load(alias: Option<String>) -> Result<Configuration, ConfigError> {
 /// # Errors
 /// Reject conflicting selections, invalid configuration or unavailable credentials.
 pub fn load_selection(
-    mut alias: Option<String>,
-    mut model: Option<String>,
+    alias: Option<String>,
+    model: Option<String>,
     thinking: Option<ThinkingLevel>,
     choice: Option<usize>,
 ) -> Result<Configuration, ConfigError> {
+    load_profile(Selection {
+        alias,
+        model,
+        thinking,
+        choice,
+        speed: None,
+    })
+}
+
+/// Resolve a selection, including its optional direct-model acceleration.
+/// # Errors
+/// Reject invalid settings, unknown choices or unavailable selected credentials.
+pub fn load_profile(mut selection: Selection) -> Result<Configuration, ConfigError> {
     let file = read_settings()?;
-    let remembered = if alias.is_none()
-        && model.is_none()
-        && thinking.is_none()
-        && choice.is_none()
+    let remembered = if selection.alias.is_none()
+        && selection.model.is_none()
+        && selection.thinking.is_none()
+        && selection.speed.is_none()
+        && selection.choice.is_none()
         && file.default_alias.is_none()
     {
         read_remembered_selection()
@@ -960,31 +1025,27 @@ pub fn load_selection(
     let provider_removed = remembered.as_ref().is_some_and(|saved| {
         saved.provider_configured && !file.providers.contains_key(&saved.provider)
     });
-    let (thinking, choice) = if let Some(saved) = &remembered {
-        alias = saved.selection.alias.clone();
-        model = saved.selection.model.clone();
-        (saved.selection.thinking, saved.selection.choice)
-    } else {
-        (thinking, choice)
-    };
-    let result =
-        resolve_selection(alias, model, thinking, choice, file).and_then(|configuration| {
-            if provider_removed {
-                return Err(ConfigError::AliasRequired);
+    if let Some(saved) = &remembered {
+        selection = saved.selection.clone();
+    }
+    let result = resolve_selection(selection, file).and_then(|configuration| {
+        if provider_removed {
+            return Err(ConfigError::AliasRequired);
+        }
+        resolve_credentials(configuration).map_err(|error| {
+            if remembered.is_some() {
+                ConfigError::AliasRequired
+            } else {
+                error
             }
-            resolve_credentials(configuration).map_err(|error| {
-                if remembered.is_some() {
-                    ConfigError::AliasRequired
-                } else {
-                    error
-                }
-            })
-        });
+        })
+    });
     match (result, remembered) {
         (Ok(configuration), Some(saved)) => {
             if configuration.model != saved.model
                 || configuration.provider.to_string() != saved.provider
                 || configuration.thinking_level != saved.thinking
+                || configuration.speed != saved.speed
             {
                 return Err(ConfigError::AliasRequired);
             }
@@ -1075,32 +1136,42 @@ pub fn save_selector_preferences(preferences: &SelectorPreferences) -> Result<()
 /// # Errors
 /// Reject unavailable home directories or failed state persistence.
 pub fn remember_selection(configuration: &Configuration) -> Result<(), ConfigError> {
-    use std::io::Write;
-    let remembered = RememberedSelection {
-        provider_configured: configuration
-            .providers_configured
-            .contains(&configuration.provider.to_string()),
-        selection: configuration.selection.clone(),
-        provider: configuration.provider.to_string(),
-        model: configuration.model.clone(),
-        thinking: configuration.thinking_level,
-    };
-    let path = selection_path().ok_or(ConfigError::Save)?;
-    let parent = path.parent().ok_or(ConfigError::Save)?;
-    std::fs::create_dir_all(parent).map_err(|_| ConfigError::Save)?;
-    let bytes = serde_json::to_vec(&remembered).map_err(|_| ConfigError::Save)?;
-    if bytes.len() > 65_536 {
-        return Err(ConfigError::FileLimit);
+    RememberedSelection::from(configuration).save()
+}
+
+impl RememberedSelection {
+    /// Save acceleration alongside the last direct model and effort, not an alias default.
+    /// # Errors
+    /// Report failures replacing local selection state.
+    pub fn set_direct_speed(&mut self, speed: Option<SpeedMode>) -> Result<(), ConfigError> {
+        if self.selection.model.is_some() {
+            self.selection.speed = speed;
+            self.speed = speed;
+            self.save()?;
+        }
+        Ok(())
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| ConfigError::Save)?;
-    temporary
-        .write_all(&bytes)
-        .and_then(|()| temporary.as_file().sync_all())
-        .map_err(|_| ConfigError::Save)?;
-    temporary.persist(&path).map_err(|_| ConfigError::Save)?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| ConfigError::Sync)
+
+    fn save(&self) -> Result<(), ConfigError> {
+        use std::io::Write;
+        let path = selection_path().ok_or(ConfigError::Save)?;
+        let parent = path.parent().ok_or(ConfigError::Save)?;
+        std::fs::create_dir_all(parent).map_err(|_| ConfigError::Save)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| ConfigError::Save)?;
+        if bytes.len() > 65_536 {
+            return Err(ConfigError::FileLimit);
+        }
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|_| ConfigError::Save)?;
+        temporary
+            .write_all(&bytes)
+            .and_then(|()| temporary.as_file().sync_all())
+            .map_err(|_| ConfigError::Save)?;
+        temporary.persist(&path).map_err(|_| ConfigError::Save)?;
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| ConfigError::Sync)
+    }
 }
 
 /// Whether startup has configured providers or aliases to offer in the model picker.
@@ -1110,6 +1181,22 @@ pub fn remember_selection(configuration: &Configuration) -> Result<(), ConfigErr
 pub fn has_configured_providers() -> Result<bool, ConfigError> {
     let file = read_settings()?;
     Ok(!file.providers.is_empty() || !file.aliases.is_empty())
+}
+
+/// Direct providers whose configured endpoints are eligible for documented speed modes.
+/// # Errors
+/// Reject unreadable or malformed configuration.
+pub fn acceleration_providers() -> Result<Vec<ProviderKind>, ConfigError> {
+    let file = read_settings()?;
+    Ok([ProviderKind::OpenAi, ProviderKind::Anthropic]
+        .into_iter()
+        .filter(|kind| {
+            file.providers
+                .get(&kind.to_string())
+                .and_then(|provider| provider.endpoint.as_deref())
+                .is_none_or(|endpoint| endpoint == kind.endpoint_default())
+        })
+        .collect())
 }
 
 /// Read presentation settings without resolving a provider or requiring credentials.
@@ -1266,6 +1353,7 @@ pub fn cycle_entries(alias: Option<&str>) -> Result<Vec<ModelSelection>, ConfigE
                 provider: entry.provider.clone(),
                 model: entry.model.clone(),
                 thinking_level: entry.thinking_level,
+                speed: entry.speed,
             }
         })
         .collect())
@@ -1361,6 +1449,9 @@ pub fn save_alias(
             });
         let entry = Alias {
             provider: provider.to_string(),
+            speed: existing
+                .filter(|alias| alias.provider == provider.to_string() && alias.model == model)
+                .and_then(|alias| alias.speed),
             model,
             thinking_level: level,
             priority,
@@ -1461,6 +1552,7 @@ pub fn setup_provider(
         model_limits: ModelLimits::default(),
         api_key: None,
         thinking_level: None,
+        speed: None,
         reasoning_summary: false,
         credential_source: if kind == ProviderKind::ChatGpt {
             CredentialSource::Subscription {
@@ -1515,6 +1607,7 @@ pub fn catalogue_provider(kind: ProviderKind) -> Result<Option<ResolvedAlias>, C
             model_limits: ModelLimits::default(),
             api_key: None,
             thinking_level: None,
+            speed: None,
             reasoning_summary: false,
             credential_source: CredentialSource::Subscription {
                 registration: Some(registration),
@@ -1547,6 +1640,7 @@ pub fn catalogue_provider(kind: ProviderKind) -> Result<Option<ResolvedAlias>, C
         model_limits: ModelLimits::default(),
         api_key,
         thinking_level: None,
+        speed: None,
         reasoning_summary: false,
         credential_source,
     }))
@@ -1563,6 +1657,17 @@ pub fn parse_thinking(value: &str) -> Result<ThinkingChoice, ConfigError> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map(|level| ThinkingChoice(Some(level)))
         .map_err(|_| ConfigError::Thinking)
+}
+
+/// Parse an explicit acceleration flag.
+/// # Errors
+/// Reject values other than `fast` and `ultrafast`.
+pub fn parse_speed(value: &str) -> Result<SpeedMode, ConfigError> {
+    match value {
+        "fast" => Ok(SpeedMode::Fast),
+        "ultrafast" => Ok(SpeedMode::Ultrafast),
+        _ => Err(ConfigError::Speed),
+    }
 }
 
 pub(crate) fn unique_table<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -1675,6 +1780,9 @@ fn build(selection: Selection, mut file: Settings) -> Result<Configuration, Conf
     if selection.thinking.is_some() && selection.model.is_none() {
         return Err(ConfigError::ThinkingSelection);
     }
+    if selection.speed.is_some() && selection.model.is_none() {
+        return Err(ConfigError::SpeedSelection);
+    }
     for entry in file.aliases.values().flatten() {
         let kind = entry
             .provider
@@ -1696,6 +1804,7 @@ fn build(selection: Selection, mut file: Settings) -> Result<Configuration, Conf
                 provider,
                 model,
                 thinking_level: selection.thinking,
+                speed: selection.speed,
                 priority: 0,
                 fallback_only: false,
                 reasoning_summary: false,
@@ -1846,6 +1955,7 @@ fn build(selection: Selection, mut file: Settings) -> Result<Configuration, Conf
                 Selection {
                     model: Some(model.clone()),
                     thinking: selection.thinking,
+                    speed: selection.speed,
                     ..Selection::default()
                 }
             } else {
@@ -1897,6 +2007,7 @@ fn build(selection: Selection, mut file: Settings) -> Result<Configuration, Conf
                 },
                 api_key: None,
                 thinking_level: alias.thinking_level,
+                speed: alias.speed,
                 reasoning_summary: alias.reasoning_summary,
                 credential_source,
             };
@@ -1943,6 +2054,7 @@ fn build(selection: Selection, mut file: Settings) -> Result<Configuration, Conf
         provider: alias.kind,
         model: alias.model.clone(),
         thinking_level: alias.thinking_level,
+        speed: alias.speed,
         reasoning_summary: alias.reasoning_summary,
         endpoint: alias.endpoint.clone(),
         api_key: alias.api_key.clone(),
@@ -1983,7 +2095,7 @@ fn validate_alias(alias: &ResolvedAlias) -> Result<(), ConfigError> {
             .then(|| "validation".into()),
         execution: cocoa_llm::ExecutionMode::Enabled,
         thinking_level: alias.thinking_level,
-        speed: None,
+        speed: alias.speed,
         session_id: "configuration-validation".into(),
     };
     let mut provider = if alias.kind == ProviderKind::ChatGpt {
@@ -1997,7 +2109,10 @@ fn validate_alias(alias: &ResolvedAlias) -> Result<(), ConfigError> {
     } else {
         cocoa_llm::Provider::new(options)
     }
-    .map_err(ConfigError::AliasOptions)?;
+    .map_err(|error| match error {
+        cocoa_llm::ProviderError::UnsupportedSpeed => ConfigError::UnsupportedSpeed,
+        error => ConfigError::AliasOptions(error),
+    })?;
     provider
         .set_model_limits(alias.model_limits)
         .map_err(ConfigError::AliasOptions)?;
@@ -2061,31 +2176,26 @@ fn credential_reference<'de, D: serde::Deserializer<'de>>(
 }
 
 fn resolve_selection(
-    mut alias: Option<String>,
-    mut model: Option<String>,
-    thinking: Option<ThinkingLevel>,
-    choice: Option<usize>,
+    mut selection: Selection,
     file: Settings,
 ) -> Result<Configuration, ConfigError> {
-    let saved_model = model.as_ref().is_some_and(|name| !name.contains('/'));
+    let saved_model = selection
+        .model
+        .as_ref()
+        .is_some_and(|name| !name.contains('/'));
     if saved_model {
-        if alias.is_some() {
+        if selection.alias.is_some() {
             return Err(ConfigError::ModelSelection);
         }
-        if thinking.is_some() {
+        if selection.thinking.is_some() {
             return Err(ConfigError::ThinkingSelection);
         }
-        alias = model.take();
+        if selection.speed.is_some() {
+            return Err(ConfigError::SpeedSelection);
+        }
+        selection.alias = selection.model.take();
     }
-    build(
-        Selection {
-            alias,
-            model,
-            thinking,
-            choice,
-        },
-        file,
-    )
+    build(selection, file)
 }
 
 fn resolve_credentials(mut configuration: Configuration) -> Result<Configuration, ConfigError> {
@@ -2120,12 +2230,33 @@ fn resolve_credentials(mut configuration: Configuration) -> Result<Configuration
 }
 
 #[derive(Deserialize, Serialize)]
-struct RememberedSelection {
+/// Captured last-selection state. It contains no credentials.
+pub struct RememberedSelection {
     selection: Selection,
     provider_configured: bool,
     provider: String,
     model: String,
     thinking: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<SpeedMode>,
+}
+
+impl From<&Configuration> for RememberedSelection {
+    fn from(configuration: &Configuration) -> Self {
+        let provider = configuration.provider.to_string();
+        let mut selection = configuration.selection.clone();
+        if selection.model.is_some() {
+            selection.speed = configuration.speed;
+        }
+        Self {
+            provider_configured: configuration.providers_configured.contains(&provider),
+            selection,
+            provider,
+            model: configuration.model.clone(),
+            thinking: configuration.thinking_level,
+            speed: configuration.speed,
+        }
+    }
 }
 
 fn validate_selector_preferences(preferences: &SelectorPreferences) -> Result<(), ConfigError> {
