@@ -122,6 +122,31 @@ impl ProjectEnvironment {
         self.local.close().await
     }
 
+    /// Close local operation admission and signal owned workers without deleting evidence.
+    ///
+    /// # Errors
+    /// Report unavailable local admission state.
+    pub fn request_stop(&self) -> Result<(), CapabilityError> {
+        self.local.request_stop()
+    }
+
+    /// Settle local workers under a shared deadline, retaining instructions and evidence.
+    /// Admission remains closed until `resume`.
+    ///
+    /// # Errors
+    /// Report unconfirmed settlement or worker failures.
+    pub async fn settle(&self, deadline: tokio::time::Instant) -> Result<(), CapabilityError> {
+        self.local.settle(deadline).await
+    }
+
+    /// Reopen a confirmed stop without changing retained instructions or observations.
+    ///
+    /// # Errors
+    /// Reject unfinished, faulted or terminal cleanup.
+    pub fn resume(&self) -> Result<(), CapabilityError> {
+        self.local.resume()
+    }
+
     async fn load_skill(
         &self,
         id: String,

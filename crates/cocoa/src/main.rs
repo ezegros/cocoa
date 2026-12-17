@@ -1,17 +1,15 @@
 //! Persistent terminal agent with matching local CLI and slash commands.
 
-mod agent_factory;
 mod clipboard;
 mod dialog;
 mod exec;
 mod mcp_command;
-mod session;
 mod session_command;
 mod session_data;
 mod status;
 mod tui;
 
-use cocoa::{auth, catalogue, config};
+use cocoa::{auth, catalogue, config, session};
 use session::run_description;
 use std::{io::IsTerminal, process::ExitCode};
 

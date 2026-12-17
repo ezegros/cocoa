@@ -3,8 +3,8 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as BlockingMutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -581,6 +581,9 @@ impl AgentManager {
                 updates,
                 calls: Semaphore::new(child.pending_operations),
                 context_calls: Semaphore::new(64),
+                stop_requested: AtomicBool::new(false),
+                stop_failed: AtomicBool::new(false),
+                stop: BlockingMutex::new(CancellationToken::new()),
                 registry: Mutex::new(Registry {
                     entries: BTreeMap::new(),
                     admissions: BTreeMap::new(),
@@ -754,6 +757,67 @@ impl AgentManager {
         .bind_context(inner)
     }
 
+    /// Close admission and cancel active constructors and engines without erasing
+    /// completed outcomes or closing retained environments. The concrete factory's
+    /// environments must also be stopped by their session owner.
+    ///
+    /// # Errors
+    /// Report unavailable cancellation state.
+    pub fn request_stop(&self) -> Result<(), CapabilityError> {
+        let stop = self.shared.stop.lock().map_err(|_| unsettled())?;
+        self.shared.stop_requested.store(true, Ordering::Release);
+        stop.cancel();
+        self.shared.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Join admitted child work under the session's absolute deadline. Admission
+    /// stays closed. A timeout faults reuse, retaining supervised tasks for cleanup.
+    ///
+    /// # Errors
+    /// Return `Unsettled` on timeout, panic or uncertain constructor/engine settlement.
+    pub async fn settle(&self, deadline: Instant) -> Result<(), CapabilityError> {
+        self.request_stop()?;
+        let result = tokio::time::timeout_at(deadline, async {
+            self.join_tasks(deadline).await?;
+            let registry = self.shared.registry.lock().await;
+            if registry.faulted || self.shared.stop_failed.load(Ordering::Acquire) {
+                Err(unsettled())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                self.shared.stop_failed.store(true, Ordering::Release);
+                Err(unsettled())
+            }
+        }
+    }
+
+    /// Reopen settled child admission, preserving handles, outcomes and shared context.
+    /// The owner must first settle every retained environment and other session worker.
+    ///
+    /// # Errors
+    /// Reject active, permanently closed or faulted coordination.
+    pub fn resume(&self) -> Result<(), CapabilityError> {
+        let registry = self.shared.registry.try_lock().map_err(|_| unsettled())?;
+        if registry.closed
+            || registry.faulted
+            || self.shared.stop_failed.load(Ordering::Acquire)
+            || registry.entries.values().any(|entry| {
+                entry.stage.active() || entry.task.as_ref().is_some_and(|task| task.pending())
+            })
+        {
+            return Err(unsettled());
+        }
+        *self.shared.stop.lock().map_err(|_| unsettled())? = CancellationToken::new();
+        self.shared.stop_requested.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Revoke admission and handles, cancel active children and join all owned
     /// engines and adapter resources under one bounded cleanup window. A timed-out
     /// join remains supervised and a subsequent shutdown can retry joining it.
@@ -855,6 +919,9 @@ struct Shared {
     attachment: Option<SessionAttachment>,
     calls: Semaphore,
     context_calls: Semaphore,
+    stop_requested: AtomicBool,
+    stop_failed: AtomicBool,
+    stop: BlockingMutex<CancellationToken>,
     registry: Mutex<Registry>,
     changed: watch::Sender<()>,
     updates: broadcast::Sender<Arc<AgentUpdate>>,
@@ -1296,6 +1363,9 @@ impl ManagedCapabilities {
         }
         let mut registry = self.manager.shared.registry.lock().await;
         registry.check()?;
+        if self.manager.shared.stop_requested.load(Ordering::Acquire) {
+            return Err(tool("session_stopping", "session is stopping"));
+        }
         check_caller(limits, &cancellation)?;
         let selection = AgentSelection {
             alias: arguments.alias,
@@ -1429,7 +1499,13 @@ impl ManagedCapabilities {
             selection,
             reference,
             creator: self.creator.clone(),
-            cancellation: CancellationToken::new(),
+            cancellation: self
+                .manager
+                .shared
+                .stop
+                .lock()
+                .map_err(|_| unsettled())?
+                .child_token(),
             stage: Stage::Starting,
             activity: ActivityStatus::Running,
             task: None,

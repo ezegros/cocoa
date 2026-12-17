@@ -1885,6 +1885,106 @@ async fn exited_background_jobs_do_not_turn_success_into_cleanup_failure() -> Te
 }
 
 #[tokio::test]
+async fn reusable_stop_preserves_observations_commands_and_other_environments() -> TestResult {
+    let fixture = Fixture::new(CodingLimits {
+        preview_lines: 1,
+        ..limits()
+    })
+    .await?;
+    let other = Fixture::new(limits()).await?;
+    let missing = fixture.read("committed").await?;
+    let written = fixture
+        .call(
+            "cocoa.write",
+            json!({"file":missing["file"],"content":"kept"}),
+        )
+        .await?;
+    async fn start(host: &CodingCapabilities) -> Result<Value, CapabilityError> {
+        host.call(
+        "cocoa.run", json!({"command":"printf 'retained-evidence\\nextra\\n'; printf '%s' $$ > ready; while ! test -e release; do sleep 0.005; done; printf forbidden > effect"}),
+        work(4096), CancellationToken::new()).await
+    }
+    let command = start(&fixture.host).await?;
+    let other_command = start(&other.host).await?;
+    wait_for(fixture.directory.path().join("ready")).await?;
+    wait_for(other.directory.path().join("ready")).await?;
+    let before = fixture
+        .call(
+            "cocoa.wait",
+            json!({"handles":{"command":command["reference"]},"timeout_ms":0}),
+        )
+        .await?;
+    fixture.environment.request_stop()?;
+    assert!(fixture.read("committed").await.is_err());
+    fixture
+        .environment
+        .settle(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await?;
+    assert!(fixture.read("committed").await.is_err());
+    fixture.environment.resume()?;
+    assert_eq!(
+        fixture
+            .call(
+                "cocoa.read",
+                json!({"file":written["file"],"start_line":1,"line_count":200})
+            )
+            .await?["page"]["text"],
+        "kept"
+    );
+    let after = fixture
+        .call(
+            "cocoa.wait",
+            json!({"handles":{"command":command["reference"]},"timeout_ms":0}),
+        )
+        .await?;
+    assert_eq!(after["command"]["status"]["kind"], "signalled");
+    assert_eq!(after["command"]["stdout"]["text"], "retained-evidence\n");
+    assert_eq!(
+        after["command"]["stdout"]["output_path"],
+        before["command"]["stdout"]["output_path"]
+    );
+    assert_eq!(
+        fs::read_to_string(
+            after["command"]["stdout"]["output_path"]
+                .as_str()
+                .ok_or("output path")?
+        )?,
+        "retained-evidence\nextra\n"
+    );
+    fs::write(fixture.directory.path().join("release"), "go")?;
+    assert!(!fixture.directory.path().join("effect").exists());
+    fs::write(other.directory.path().join("release"), "go")?;
+    assert_eq!(
+        other
+            .call(
+                "cocoa.wait",
+                json!({"handles":{"command":other_command["reference"]}})
+            )
+            .await?["command"]["status"]["code"],
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(other.directory.path().join("effect"))?,
+        "forbidden"
+    );
+    fixture.environment.request_stop()?;
+    fixture
+        .environment
+        .settle(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await?;
+    fixture.environment.resume()?;
+    assert_eq!(
+        fixture
+            .call("cocoa.run", json!({"command":"printf next"}))
+            .await?["stdout"]["text"],
+        "next"
+    );
+    fixture.environment.close().await?;
+    other.environment.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unconfirmed_group_cleanup_is_bounded_and_keeps_unknown_effects() -> TestResult {
     let fixture = Fixture::new(limits()).await?;
     let receipt = fixture

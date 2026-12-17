@@ -80,6 +80,7 @@ pub enum ConfigurationError {
 pub struct LocalEnvironment {
     inner: Arc<Inner>,
     runtime: Mutex<Runtime>,
+    admission: BlockingMutex<Admission>,
 }
 
 impl LocalEnvironment {
@@ -147,7 +148,75 @@ impl LocalEnvironment {
                 commands: HashMap::new(),
                 failure: None,
             }),
+            admission: BlockingMutex::new(Admission {
+                cancellation: CancellationToken::new(),
+                state: AdmissionState::Ready,
+            }),
         })
+    }
+
+    /// Block new operations and signal all admitted file and command workers.
+    /// Retained snapshots, receipts and captured output are not removed.
+    ///
+    /// # Errors
+    /// Report unavailable admission state.
+    pub fn request_stop(&self) -> Result<(), CapabilityError> {
+        let mut admission = self.admission.lock().map_err(|_| stop_unsettled())?;
+        if matches!(admission.state, AdmissionState::Ready) {
+            admission.state = AdmissionState::Stopping;
+        }
+        admission.cancellation.cancel();
+        Ok(())
+    }
+
+    /// Join admitted workers by the caller's absolute deadline, keeping admission
+    /// closed. Call `resume` only after every owner in the session has settled.
+    /// Dropping this wait does not abort workers. A timeout permanently faults reuse.
+    /// Process-group cleanup cannot prove escaped descendants or external effects stopped.
+    ///
+    /// # Errors
+    /// Report worker failures or unconfirmed settlement. Workers and evidence remain owned.
+    pub async fn settle(&self, deadline: tokio::time::Instant) -> Result<(), CapabilityError> {
+        self.request_stop()?;
+        let result = tokio::time::timeout_at(deadline, async {
+            let mut runtime = self.runtime.lock().await;
+            while let Some(result) = runtime.workers.join_next().await {
+                runtime.record_worker(result);
+            }
+            match &runtime.failure {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(stop_unsettled()));
+        let mut admission = self.admission.lock().map_err(|_| stop_unsettled())?;
+        if result.is_err() {
+            admission.state = AdmissionState::Faulted;
+        } else if matches!(admission.state, AdmissionState::Stopping) {
+            admission.state = AdmissionState::Settled;
+        }
+        result
+    }
+
+    /// Reopen a confirmed stop with fresh cancellation controls and retained evidence.
+    ///
+    /// # Errors
+    /// Reject incomplete, faulted or terminal cleanup. Calling on a ready backend is harmless.
+    pub fn resume(&self) -> Result<(), CapabilityError> {
+        let mut admission = self.admission.lock().map_err(|_| stop_unsettled())?;
+        if self.inner.shutdown.is_cancelled() {
+            return Err(stop_unsettled());
+        }
+        match admission.state {
+            AdmissionState::Ready => Ok(()),
+            AdmissionState::Settled => {
+                admission.cancellation = CancellationToken::new();
+                admission.state = AdmissionState::Ready;
+                Ok(())
+            }
+            AdmissionState::Stopping | AdmissionState::Faulted => Err(stop_unsettled()),
+        }
     }
 
     /// Cancel and settle owned work, then remove snapshots and retained output.
@@ -160,6 +229,7 @@ impl LocalEnvironment {
     /// on repeated close calls; filesystem removal failures can be retried.
     pub async fn close(&self) -> Result<(), CapabilityError> {
         self.inner.shutdown.cancel();
+        self.request_stop()?;
         let mut runtime = self.runtime.lock().await;
         runtime.closed = true;
         while let Some(result) = runtime.workers.join_next().await {
@@ -345,6 +415,15 @@ impl CodingEnvironment for LocalEnvironment {
                 Effects::None,
             ));
         }
+        let stop = {
+            let admission = self.admission.lock().map_err(|_| stop_unsettled())?;
+            if !matches!(admission.state, AdmissionState::Ready)
+                && !self.inner.shutdown.is_cancelled()
+            {
+                return Err(CapabilityError::Cancelled);
+            }
+            admission.cancellation.clone()
+        };
         let permit = self
             .inner
             .operations
@@ -364,6 +443,9 @@ impl CodingEnvironment for LocalEnvironment {
                 "Coding environment is closed",
                 Effects::None,
             ));
+        }
+        if stop.is_cancelled() {
+            return Err(CapabilityError::Cancelled);
         }
         while let Some(result) = runtime.workers.try_join_next() {
             runtime.record_worker(result);
@@ -388,7 +470,7 @@ impl CodingEnvironment for LocalEnvironment {
                     tool("capacity", "Cannot reserve command storage", Effects::None)
                 })?;
                 let command =
-                    crate::process::accept(self.inner.clone(), arguments, &context).await?;
+                    crate::process::accept(self.inner.clone(), arguments, &context, stop).await?;
                 let receipt = json!({"reference":command.reference,"kind":"process"});
                 runtime
                     .commands
@@ -425,8 +507,10 @@ impl CodingEnvironment for LocalEnvironment {
             let work = execute_owned(inner.clone(), operation, context);
             tokio::pin!(work);
             let result = tokio::select! {
-                result = &mut work => result,
+                biased;
                 () = inner.shutdown.cancelled() => { token.cancel(); work.await }
+                () = stop.cancelled() => { token.cancel(); work.await }
+                result = &mut work => result,
             };
             let failure = match &result {
                 Err(error @ CapabilityError::Tool { code, .. }) if code == "backend" => {
@@ -465,6 +549,24 @@ struct Runtime {
     workers: JoinSet<Result<(), CapabilityError>>,
     commands: HashMap<String, Arc<crate::process::CommandEntry>>,
     failure: Option<CapabilityError>,
+}
+
+struct Admission {
+    cancellation: CancellationToken,
+    state: AdmissionState,
+}
+
+enum AdmissionState {
+    Ready,
+    Stopping,
+    Settled,
+    Faulted,
+}
+
+fn stop_unsettled() -> CapabilityError {
+    CapabilityError::Unsettled {
+        message: "Coding environment stop could not be confirmed".into(),
+    }
 }
 
 impl Runtime {

@@ -3,14 +3,6 @@
 #[path = "support/process.rs"]
 mod process;
 
-// Exercise the binary's session owner without adding a library API or CLI test hook.
-#[path = "../src/agent_factory.rs"]
-#[allow(dead_code)]
-mod agent_factory;
-#[path = "../src/session.rs"]
-#[allow(dead_code)]
-mod session;
-
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -21,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use cocoa::mcp::{HttpGrant, McpError, McpManager, RuntimeGrant, Server, StdioGrant};
-use cocoa::{catalogue, config};
+use cocoa::{config, session};
 use cocoa_core::{
     capability::{CapabilityDescription, CapabilityError, CapabilityHost, Effects},
     execution::WorkLimits,
@@ -455,6 +447,30 @@ async fn stdio_grant_replacement_and_shutdown_revoke_functions_but_allow_reuse()
     fixture.manager.configure_runtime(BTreeMap::new())?;
     fixture.manager.shutdown().await?;
     assert_reaped(reused_pid)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_settlement_keeps_admission_closed_until_the_session_resumes()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new("healthy", "token")?;
+    fixture.manager.connect("peer").await?;
+    let old = fixture.binding()?;
+    fixture.manager.request_shutdown()?;
+    assert!(fixture.manager.resume().is_err());
+    fixture
+        .manager
+        .settle(tokio::time::Instant::now() + Duration::from_secs(1))
+        .await?;
+    fixture.assert_reaped()?;
+    assert!(fixture.manager.connect("peer").await.is_err());
+    assert!(fixture.manager.configure_runtime(BTreeMap::new()).is_err());
+    fixture.manager.resume()?;
+    assert!(fixture.host().bindings().is_empty());
+    fixture.manager.connect("peer").await?;
+    assert_ne!(fixture.binding()?, old);
+    fixture.call(json!({"after-stop":true})).await?;
+    fixture.manager.shutdown().await?;
     Ok(())
 }
 

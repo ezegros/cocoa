@@ -60,6 +60,7 @@ pub(crate) struct AcceptedCommand {
     reservation: Reservation,
     _permit: OwnedSemaphorePermit,
     accepted: tokio::time::Instant,
+    stop: CancellationToken,
 }
 
 /// All fallible capacity and receipt checks precede spawning. There is no await
@@ -68,6 +69,7 @@ pub(crate) async fn accept(
     inner: Arc<Inner>,
     arguments: RunArguments,
     context: &CodingContext,
+    stop: CancellationToken,
 ) -> Result<AcceptedCommand, CapabilityError> {
     static NEXT_COMMAND: AtomicU64 = AtomicU64::new(1);
     let permit = inner.processes.clone().try_acquire_owned().map_err(|_| {
@@ -148,6 +150,9 @@ pub(crate) async fn accept(
     });
     command.wrap(ProcessGroup::leader());
     context.check()?;
+    if stop.is_cancelled() {
+        return Err(CapabilityError::Cancelled);
+    }
     let child = command.spawn().map_err(|error| {
         tool(
             "process_start",
@@ -193,6 +198,7 @@ pub(crate) async fn accept(
         reservation,
         _permit: permit,
         accepted: tokio::time::Instant::now(),
+        stop,
     })
 }
 
@@ -425,6 +431,13 @@ impl AcceptedCommand {
                 if status.is_some() && stdout_done && stderr_done { return Ok(()); }
                 tokio::select! {
                     biased;
+                    () = self.stop.cancelled() => {
+                        if status.is_none() {
+                            cleanup_attempted = true;
+                            status = Some(cleanup(self.child.as_mut(), self.process_group).await?);
+                        }
+                        return Ok(());
+                    }
                     () = self.inner.shutdown.cancelled() => {
                         if status.is_none() {
                             cleanup_attempted = true;

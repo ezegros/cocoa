@@ -1,6 +1,11 @@
 //! Private production adapters for depth-one, REPL-spawned child agents.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex as BlockingMutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use cocoa::agents::{AgentFactory, AgentParticipant, AgentSelection};
@@ -17,6 +22,7 @@ use cocoa_tools::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate as cocoa;
 use crate::config::ResolvedAlias;
 
 /// Captured alias choices and the live caller profile used for child selection.
@@ -38,7 +44,8 @@ pub struct LocalAgentFactory {
     environment: BTreeMap<String, String>,
     session_id: String,
     mcp: cocoa::mcp::McpManager,
-    children: Mutex<BTreeMap<AgentId, OwnedEnvironment>>,
+    children: BlockingMutex<Children>,
+    creation: Mutex<()>,
 }
 
 impl LocalAgentFactory {
@@ -70,7 +77,11 @@ impl LocalAgentFactory {
             environment,
             session_id,
             mcp,
-            children: Mutex::new(BTreeMap::new()),
+            children: BlockingMutex::new(Children {
+                entries: BTreeMap::new(),
+                stopping: false,
+            }),
+            creation: Mutex::new(()),
         }
     }
 
@@ -95,6 +106,47 @@ impl LocalAgentFactory {
             attachment.public_id().as_str().into(),
             mcp,
         )
+    }
+
+    /// Signal every retained environment, including commands of completed children.
+    /// Constructors registering an environment during settlement inherit this barrier.
+    pub(crate) fn request_stop(&self) -> Result<(), CapabilityError> {
+        let mut children = self.children.lock().map_err(|_| unsettled())?;
+        children.stopping = true;
+        let mut failed = false;
+        for child in children.entries.values() {
+            failed |= child.environment.request_stop().is_err();
+        }
+        if failed { Err(unsettled()) } else { Ok(()) }
+    }
+
+    /// Call after the manager has joined constructors, so the retained set is final.
+    pub(crate) async fn settle(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), CapabilityError> {
+        let environments = {
+            let children = self.children.lock().map_err(|_| unsettled())?;
+            children
+                .entries
+                .values()
+                .map(|child| child.environment.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut failed = false;
+        for environment in environments {
+            failed |= environment.settle(deadline).await.is_err();
+        }
+        if failed { Err(unsettled()) } else { Ok(()) }
+    }
+
+    pub(crate) fn resume(&self) -> Result<(), CapabilityError> {
+        let mut children = self.children.lock().map_err(|_| unsettled())?;
+        for child in children.entries.values() {
+            child.environment.resume()?;
+        }
+        children.stopping = false;
+        Ok(())
     }
 
     fn selected_candidates(
@@ -128,18 +180,24 @@ impl AgentFactory for LocalAgentFactory {
         cancellation: CancellationToken,
     ) -> Result<Engine, CapabilityError> {
         let id = participant.id();
-        let mut children = tokio::select! {
+        let _creation = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(CapabilityError::Cancelled),
-            children = self.children.lock() => children,
+            creation = self.creation.lock() => creation,
         };
         if cancellation.is_cancelled() {
             return Err(CapabilityError::Cancelled);
         }
-        if children.len() >= 32 || children.contains_key(&id) {
-            return Err(setup_failed(
-                "Child agent ownership limit or identity conflict",
-            ));
+        {
+            let children = self.children.lock().map_err(|_| unsettled())?;
+            if children.stopping {
+                return Err(CapabilityError::Cancelled);
+            }
+            if children.entries.len() >= 32 || children.entries.contains_key(&id) {
+                return Err(setup_failed(
+                    "Child agent ownership limit or identity conflict",
+                ));
+            }
         }
         let alias = self.selected_candidates(selection)?;
         if self.session_id.is_empty()
@@ -230,18 +288,28 @@ impl AgentFactory for LocalAgentFactory {
             Some(store) => environment.with_instruction_acceptance(Arc::new(store)),
             None => environment,
         });
-        children.insert(
-            id,
-            OwnedEnvironment {
-                environment: environment.clone(),
-                _store: store.clone(),
-                shutdown_timeout: limits.shutdown_timeout,
-                cleanup: EnvironmentCleanup::AfterEngineShutdown,
-            },
-        );
+        {
+            let mut children = self.children.lock().map_err(|_| unsettled())?;
+            if children.stopping {
+                environment.request_stop()?;
+            }
+            children.entries.insert(
+                id,
+                OwnedEnvironment {
+                    environment: environment.clone(),
+                    _store: store.clone(),
+                    shutdown_timeout: limits.shutdown_timeout,
+                    cleanup: EnvironmentCleanup::AfterEngineShutdown,
+                },
+            );
+        }
         if cancellation.is_cancelled() {
             close_environment(&environment, limits.shutdown_timeout).await?;
-            children.remove(&id);
+            self.children
+                .lock()
+                .map_err(|_| unsettled())?
+                .entries
+                .remove(&id);
             return Err(CapabilityError::Cancelled);
         }
         let executor = match QuickJsExecutor::new(QuickJsOptions {
@@ -258,8 +326,13 @@ impl AgentFactory for LocalAgentFactory {
         {
             Ok(executor) => executor,
             Err(QuickJsError::Initialization { .. }) => {
-                children.get_mut(&id).ok_or_else(unsettled)?.cleanup =
-                    EnvironmentCleanup::UnconfirmedWorker;
+                self.children
+                    .lock()
+                    .map_err(|_| unsettled())?
+                    .entries
+                    .get_mut(&id)
+                    .ok_or_else(unsettled)?
+                    .cleanup = EnvironmentCleanup::UnconfirmedWorker;
                 return Err(unsettled());
             }
             Err(
@@ -268,7 +341,11 @@ impl AgentFactory for LocalAgentFactory {
                 | QuickJsError::InitializationSettled { .. },
             ) => {
                 close_environment(&environment, limits.shutdown_timeout).await?;
-                children.remove(&id);
+                self.children
+                    .lock()
+                    .map_err(|_| unsettled())?
+                    .entries
+                    .remove(&id);
                 return Err(setup_failed("Cannot initialize child JavaScript runtime"));
             }
         };
@@ -296,16 +373,32 @@ impl AgentFactory for LocalAgentFactory {
     }
 
     async fn close_agent(&self, agent: AgentId, _name: &str) -> Result<(), CapabilityError> {
-        let mut children = self.children.lock().await;
-        if let Some(child) = children.get(&agent) {
-            if matches!(child.cleanup, EnvironmentCleanup::UnconfirmedWorker) {
-                return Err(unsettled());
+        let child = {
+            let children = self.children.lock().map_err(|_| unsettled())?;
+            if let Some(child) = children.entries.get(&agent) {
+                if matches!(child.cleanup, EnvironmentCleanup::UnconfirmedWorker) {
+                    return Err(unsettled());
+                }
+                Some((child.environment.clone(), child.shutdown_timeout))
+            } else {
+                None
             }
-            close_environment(&child.environment, child.shutdown_timeout).await?;
-            children.remove(&agent);
+        };
+        if let Some((environment, timeout)) = child {
+            close_environment(&environment, timeout).await?;
+            self.children
+                .lock()
+                .map_err(|_| unsettled())?
+                .entries
+                .remove(&agent);
         }
         Ok(())
     }
+}
+
+struct Children {
+    entries: BTreeMap<AgentId, OwnedEnvironment>,
+    stopping: bool,
 }
 
 struct OwnedEnvironment {

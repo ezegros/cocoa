@@ -2,8 +2,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::persistence::SqliteStore;
 use async_trait::async_trait;
-use cocoa::persistence::SqliteStore;
 use cocoa_core::model::{
     ModelError, ModelProvider, ModelRequest, ModelResponse, RequestAccounting, RequestTokenBudget,
     SummaryRequest,

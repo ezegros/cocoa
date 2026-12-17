@@ -183,6 +183,7 @@ struct Shared {
     search_provider: RwLock<SearchProvider>,
     stdio: stdio::Registry,
     stopping: AtomicBool,
+    settled: AtomicBool,
     shutdown: tokio::sync::Mutex<()>,
 }
 
@@ -456,6 +457,7 @@ impl McpManager {
                 search_provider: RwLock::new(SearchProvider::default()),
                 stdio: stdio::Registry::default(),
                 stopping: AtomicBool::new(false),
+                settled: AtomicBool::new(false),
                 shutdown: tokio::sync::Mutex::new(()),
             }),
         })
@@ -619,7 +621,9 @@ impl McpManager {
             .entries
             .write()
             .map_err(|_| McpError::Unavailable)?;
-        self.shared.stopping.store(true, Ordering::Release);
+        if !self.shared.stopping.swap(true, Ordering::AcqRel) {
+            self.shared.settled.store(false, Ordering::Release);
+        }
         for entry in entries.values() {
             entry.revoked.cancel();
             *entry.state.write().map_err(|_| McpError::Unavailable)? = Connection::Disconnected;
@@ -644,11 +648,54 @@ impl McpManager {
             .map_err(|_| McpError::Cleanup)?;
         self.request_shutdown()?;
         self.shared.stdio.shutdown(deadline).await?;
+        self.shared.settled.store(true, Ordering::Release);
+        self.reopen()
+    }
+
+    /// Signal shutdown and join local MCP owners by a shared absolute deadline.
+    /// Leave admission closed so a session can finish its other owners first.
+    /// Dropping this wait retains supervised tasks. This does not prove that
+    /// already-sent HTTP calls, escaped descendants or external effects stopped.
+    ///
+    /// # Errors
+    /// Report unconfirmed cleanup or unavailable state; admission remains closed.
+    pub async fn settle(&self, deadline: tokio::time::Instant) -> Result<(), McpError> {
+        self.request_shutdown()?;
+        let _shutdown = tokio::time::timeout_at(deadline, self.shared.shutdown.lock())
+            .await
+            .map_err(|_| McpError::Cleanup)?;
+        self.request_shutdown()?;
+        self.shared.stdio.shutdown(deadline).await?;
+        self.shared.settled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reopen a confirmed local stop with fresh grant identities. Explicit connection
+    /// is still required; old generated functions stay revoked and no call is replayed.
+    /// The session owner must serialize this with its stop/shutdown lifecycle.
+    ///
+    /// # Errors
+    /// Reject unfinished settlement or unavailable state.
+    pub fn resume(&self) -> Result<(), McpError> {
+        let _shutdown = self
+            .shared
+            .shutdown
+            .try_lock()
+            .map_err(|_| McpError::Cleanup)?;
+        self.reopen()
+    }
+
+    fn reopen(&self) -> Result<(), McpError> {
         let mut entries = self
             .shared
             .entries
             .write()
             .map_err(|_| McpError::Unavailable)?;
+        if !self.shared.stopping.load(Ordering::Acquire)
+            || !self.shared.settled.load(Ordering::Acquire)
+        {
+            return Err(McpError::Cleanup);
+        }
         for entry in entries.values_mut() {
             *entry = Arc::new(Entry {
                 identity: self.shared.grants.fetch_add(1, Ordering::Relaxed),

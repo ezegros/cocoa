@@ -1710,6 +1710,93 @@ async fn oversized_group_does_not_consume_individual_answers() -> Result<(), Box
 }
 
 #[tokio::test]
+async fn reusable_stop_joins_constructors_and_running_children_without_closing_evidence()
+-> Result<(), Box<dyn Error>> {
+    let blocked = Arc::new(Script::new(vec![Step::Answer("forbidden")], true));
+    let later = Arc::new(Script::new(vec![Step::Answer("reused")], false));
+    let factory = Arc::new(Factory::new([
+        ("running", blocked.clone()),
+        ("later", later),
+    ]));
+    let manager = manager(factory.clone(), 2, 4)?;
+    let host = manager.bind("medium".into(), Arc::new(EmptyHost))?;
+    let constructing = spawn(&host, "setup_settlement", "work", "medium").await?;
+    factory.setup_entered.acquire().await?.forget();
+    let running = spawn(&host, "running", "work", "medium").await?;
+    blocked.entered.acquire().await?.forget();
+
+    manager.request_stop()?;
+    assert!(matches!(spawn(&host, "later", "work", "medium").await,
+        Err(CapabilityError::Tool {code, ..}) if code == "session_stopping"));
+    assert!(manager.resume().is_err());
+    factory.setup_release.add_permits(1);
+    manager
+        .settle(Instant::now() + Duration::from_secs(2))
+        .await?;
+    assert!(factory.closed.lock().await.is_empty());
+    manager.resume()?;
+    let results = wait(
+        &host,
+        json!({"setup":constructing,"running":running}),
+        None,
+        4096,
+    )
+    .await?;
+    assert_eq!(results["setup"]["status"], "cancelled");
+    assert_eq!(results["running"]["status"], "cancelled");
+    blocked.release.add_permits(1);
+    let later = spawn(&host, "later", "work", "medium").await?;
+    assert_eq!(
+        wait(&host, json!({"later":later}), None, 4096).await?["later"]["answer"],
+        "reused"
+    );
+    manager.request_stop()?;
+    manager
+        .settle(Instant::now() + Duration::from_secs(2))
+        .await?;
+    manager.resume()?;
+    assert_eq!(
+        wait(&host, json!({"later":later}), None, 4096).await?["later"]["answer"],
+        "reused"
+    );
+    manager.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reusable_stop_timeout_does_not_drop_construction_or_restore_admission()
+-> Result<(), Box<dyn Error>> {
+    let factory = Arc::new(Factory::new([]));
+    let manager = manager(factory.clone(), 2, 3)?;
+    let host = manager.bind("medium".into(), Arc::new(EmptyHost))?;
+    spawn(&host, "setup_settlement", "work", "medium").await?;
+    factory.setup_entered.acquire().await?.forget();
+    manager.request_stop()?;
+    let before = Instant::now();
+    assert!(matches!(
+        manager.settle(before + Duration::from_millis(20)).await,
+        Err(CapabilityError::Unsettled { .. })
+    ));
+    assert!(before.elapsed() < Duration::from_millis(250));
+    assert!(factory.closed.lock().await.is_empty());
+    factory.setup_release.add_permits(1);
+    assert!(
+        manager
+            .settle(Instant::now() + Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    assert!(manager.resume().is_err());
+    assert!(spawn(&host, "later", "work", "medium").await.is_err());
+    let cleanup = manager.shutdown().await;
+    assert_eq!(*factory.closed.lock().await, vec!["setup_settlement"]);
+    if let Err(error) = cleanup {
+        assert!(matches!(error, CapabilityError::Unsettled { .. }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_keeps_capacity_until_settlement_and_shutdown_can_resume()
 -> Result<(), Box<dyn Error>> {
     let factory = Arc::new(Factory::new([]));

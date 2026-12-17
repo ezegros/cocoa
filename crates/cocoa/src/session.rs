@@ -1,10 +1,14 @@
-//! Owned engine, coding environment and child-agent cleanup for a terminal session.
+//! Owned local sessions, opt-in reusable Stop and consuming terminal cleanup.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[path = "startup_model.rs"]
 pub(crate) mod startup_model;
 
+mod stop;
+pub use stop::{ReusableSession, SessionRunError, StopControl, StopError};
+
+use crate as cocoa;
 use crate::{agent_factory, config};
 use cocoa::{
     agents::{AgentLimits, AgentManager, AgentUpdates},
@@ -19,7 +23,10 @@ use cocoa_tools::{
     CodingCapabilities, CodingLimits, LocalConfiguration, LocalEnvironment, ProjectEnvironment,
 };
 
-pub(crate) struct Session {
+/// A local engine and all resources owned by its root and depth-one children.
+/// Native callers own root-turn cancellation and consuming `close`; callers needing
+/// session-wide cancellation transfer ownership through `into_reusable`.
+pub struct Session {
     pub engine: Engine,
     pub events: EventPublisher,
     pub agent_updates: AgentUpdates,
@@ -27,8 +34,10 @@ pub(crate) struct Session {
     pub message_steering: bool,
     pub mcp: cocoa::mcp::McpManager,
     agents: AgentManager,
+    factory: Arc<agent_factory::LocalAgentFactory>,
     environment: Arc<ProjectEnvironment>,
     shutdown_timeout: Duration,
+    stop_timeout: Duration,
 }
 
 impl Session {
@@ -124,25 +133,27 @@ impl Session {
         )?);
         let input_bytes = configuration.engine.limits().input_bytes;
         let shutdown_timeout = configuration.engine.limits().shutdown_timeout;
+        let stop_timeout = configuration.engine.limits().settlement_timeout + shutdown_timeout;
         let (events, _) = EventPublisher::channel(64, 4096).map_err(CommandError::Events)?;
+        let factory = Arc::new(agent_factory::LocalAgentFactory::new_durable(
+            agent_factory::AgentModels {
+                aliases: configuration.candidates,
+                caller: provider.clone(),
+            },
+            configuration.store,
+            compaction,
+            working_directory.clone(),
+            environment.clone(),
+            attachment.clone(),
+            mcp.clone(),
+        ));
         let agents = AgentManager::attach(
             AgentLimits {
                 active: configuration.agents_active,
                 retained: configuration.agents_retained,
             },
             configuration.engine.limits(),
-            Arc::new(agent_factory::LocalAgentFactory::new_durable(
-                agent_factory::AgentModels {
-                    aliases: configuration.candidates,
-                    caller: provider.clone(),
-                },
-                configuration.store,
-                compaction,
-                working_directory.clone(),
-                environment.clone(),
-                attachment.clone(),
-                mcp.clone(),
-            )),
+            factory.clone(),
             attachment,
         )
         .await
@@ -239,11 +250,24 @@ impl Session {
             message_steering: configuration.message_steering,
             mcp,
             agents,
+            factory,
             environment,
             shutdown_timeout,
+            stop_timeout,
         })
     }
 
+    /// Transfer execution to a reusable owner with independently reachable Stop.
+    /// Native callers may instead keep using `engine` and consuming `close`.
+    #[must_use]
+    pub fn into_reusable(self) -> ReusableSession {
+        ReusableSession::new(self)
+    }
+
+    /// Check whether admitted child work has yet to settle.
+    ///
+    /// # Errors
+    /// Report closed, stopping or faulted child coordination.
     pub async fn has_active_agents(&self) -> Result<bool, CommandError> {
         self.agents
             .has_active_agents()
@@ -292,8 +316,9 @@ impl Drop for McpSetup {
     }
 }
 
+/// Session construction, execution and cleanup failures shared by local callers.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CommandError {
+pub enum CommandError {
     #[error(transparent)]
     Persistence(#[from] cocoa::persistence::PersistenceError),
     #[error("cannot restore engine: {0}")]
@@ -318,6 +343,8 @@ pub(crate) enum CommandError {
     Executor(#[source] cocoa_quickjs::QuickJsError),
     #[error("shutdown failed")]
     Shutdown(#[source] ShutdownError),
+    #[error(transparent)]
+    Stop(#[from] StopError),
 }
 
 impl CommandError {
@@ -329,6 +356,7 @@ impl CommandError {
                 | Self::CodingCleanup(_)
                 | Self::Mcp(cocoa::mcp::McpError::Cleanup)
                 | Self::Shutdown(_)
+                | Self::Stop(_)
                 | Self::Executor(cocoa_quickjs::QuickJsError::Initialization { .. })
                 | Self::Resume(cocoa_core::engine::ResumeError::Settlement { .. })
         )
@@ -336,7 +364,8 @@ impl CommandError {
 }
 
 /// Caller-facing reason for one invocation failure, naming the deadline bound that fired.
-pub(crate) fn run_description(error: &RunError) -> String {
+#[must_use]
+pub fn run_description(error: &RunError) -> String {
     match error {
         RunError::Cancelled | RunError::TurnCancelled { .. } => "cancelled".to_owned(),
         RunError::Deadline { cause } => cause.to_string(),
