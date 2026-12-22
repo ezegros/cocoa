@@ -1,5 +1,9 @@
 //! Real SQLite, provider HTTP, instruction assembly, tools and QuickJS continuation.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{local_environment, private_directory, quickjs_options};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -17,7 +21,7 @@ use cocoa::persistence::{
 };
 use cocoa_core::{
     compaction::{Checkpoint, CheckpointLimits, CheckpointProposal, CompactionPolicy, Recap},
-    engine::{Engine, EngineAdapters, EngineSettings, Limits, RunRequest},
+    engine::{Engine, EngineAdapters, EngineSettings, RunRequest},
     execution::CellResponse,
     model::{Image, ModelAction, ModelResponse},
     store::{
@@ -26,10 +30,8 @@ use cocoa_core::{
     },
 };
 use cocoa_llm::{Provider, ProviderKind, ProviderOptions, openai::ExecutionMode};
-use cocoa_quickjs::{FeedbackLimits, QuickJsExecutor, QuickJsOptions};
-use cocoa_tools::{
-    CodingCapabilities, CodingLimits, LocalConfiguration, LocalEnvironment, ProjectEnvironment,
-};
+use cocoa_quickjs::QuickJsExecutor;
+use cocoa_tools::CodingCapabilities;
 use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tokio_util::sync::CancellationToken;
@@ -738,74 +740,15 @@ fn call(index: usize, code: &str) -> Value {
     json!({"id":format!("function_{index}"),"type":"function_call","status":"completed","call_id":format!("call_{index}"),"name":"exec","arguments":json!({"code":code}).to_string()})
 }
 
-fn private_directory() -> std::io::Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir()
-}
-
-async fn local_environment(
-    root: std::path::PathBuf,
-) -> Result<Arc<ProjectEnvironment>, Box<dyn Error>> {
-    Ok(Arc::new(ProjectEnvironment::new(
-        LocalEnvironment::new(
-            LocalConfiguration {
-                working_directory: root.clone(),
-                shell: "/bin/bash".into(),
-                environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-                output_directory: root.clone(),
-            },
-            CodingLimits {
-                file_bytes: 1024 * 1024,
-                observed_bytes: 2 * 1024 * 1024,
-                observations: 32,
-                processes: 2,
-                captured_output_bytes: 65536,
-                retained_output_bytes: 1024 * 1024,
-                preview_lines: 200,
-                default_timeout: Duration::from_secs(3),
-            },
-        )
-        .await?,
-        Some(root),
-    )?))
-}
-
 fn engine_settings(
     automatic: bool,
     policy: CompactionPolicy,
 ) -> Result<EngineSettings, cocoa_core::engine::SettingsError> {
-    let settings = EngineSettings::new(Limits {
-        input_bytes: 8192,
-        output_bytes: 128 * 1024,
-        record_bytes: 512 * 1024,
-        context_bytes: 1024 * 1024,
-        pending_operations: 4,
-        stall_timeout: Duration::from_secs(10),
-        settlement_timeout: Duration::from_secs(2),
-        shutdown_timeout: Duration::from_secs(2),
-    })?;
+    let settings = EngineSettings::new(runtime::limits())?;
     if automatic {
         settings.with_compaction(policy)
     } else {
         Ok(settings)
-    }
-}
-
-fn quickjs_options() -> QuickJsOptions {
-    QuickJsOptions {
-        memory_bytes: 16 * 1024 * 1024,
-        stack_bytes: 256 * 1024,
-        feedback: FeedbackLimits {
-            output_bytes: 128 * 1024,
-            printed_bytes: 64 * 1024,
-            error_bytes: 2048,
-            print_calls: 16,
-        },
     }
 }
 
