@@ -154,6 +154,7 @@ impl Bindings {
                         "capability name limit exceeded",
                     ));
                 }
+                let name = name.validate()?;
                 let arguments =
                     checked_arguments(&context, arguments, bindings.borrow().output_bytes / 2)?;
                 let mut bindings = bindings.borrow_mut();
@@ -581,6 +582,7 @@ impl Bindings {
             if message.len() > limit * 4 + 32 {
                 return Err(rquickjs::Error::Unknown);
             }
+            let message = message.validate()?;
             Ok((message.as_str().to_owned(), truncated))
         });
         let (message, truncated) = match formatted {

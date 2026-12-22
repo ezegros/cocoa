@@ -3033,6 +3033,31 @@ async fn unhandled_rejections_fail_without_discarding_prints_or_caught_recovery(
 }
 
 #[tokio::test]
+async fn queued_job_errors_settle_host_work_and_preserve_live_bindings()
+-> Result<(), Box<dyn Error>> {
+    let (mut engine, store) = engine(&[
+        "var completed; queueMicrotask(() => { capabilities.call('multiply', {left: 3, right: 7}).then(value => { completed = value; print(value); }); throw new Error('queued é🦀'); }); queueMicrotask(() => print('remaining')); print('before'); 7",
+        "print(completed)",
+    ])
+    .await?;
+    run(&mut engine).await?;
+    let feedback = outcomes(&store).await?;
+    assert!(
+        matches!(&feedback[0], CellOutcome::Failed { error: FeedbackError::Javascript { message, .. }, printed } if message.contains("queued é🦀") && printed == &[json!("before"), json!("remaining"), json!(21)]),
+        "{:?}",
+        feedback[0]
+    );
+    assert_eq!(
+        feedback[1],
+        CellOutcome::Completed {
+            printed: vec![json!(21)]
+        }
+    );
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn memory_print_and_error_bounds_preserve_earlier_prints() -> Result<(), Box<dyn Error>> {
     let (mut engine, store) = engine(&[
         "print('before allocation'); 'x'.repeat(20000000)",

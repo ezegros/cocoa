@@ -266,39 +266,45 @@ fn evaluate(
                     }
                 }
             }
-            let executed = context.execute_pending_job();
+            let drained = context.drain_jobs();
             check_interruption()?;
-            if !executed {
-                if !bindings.borrow().is_pending()
-                    && let Some(settled) = result.take()
-                {
-                    let rejection = rejections
-                        .borrow()
-                        .pending
-                        .first()
-                        .map(|(_, value)| value.clone());
-                    if rejections.borrow().exceeded {
-                        return Err(FeedbackError::Javascript {
-                            message: "unhandled rejection limit exceeded".into(),
-                            truncated: false,
-                        });
-                    }
-                    if settled.is_ok()
-                        && let Some(rejection) = rejection
-                    {
-                        result = Some(match rejection.restore(&context) {
-                            Ok(value) => Err(Bindings::thrown(bindings, &context, &format, value)),
-                            Err(error) => Err(Bindings::error(bindings, &context, &format, error)),
-                        });
-                        continue;
-                    }
-                    return match bindings.borrow_mut().failure.take() {
-                        Some(error) => Err(error),
-                        None => settled,
-                    };
-                }
-                thread::sleep(Duration::from_millis(1));
+            if let Err(error) = drained {
+                result = Some(match error.into_value(&context) {
+                    Ok(value) => Err(Bindings::thrown(bindings, &context, &format, value)),
+                    Err(error) => Err(Bindings::error(bindings, &context, &format, error)),
+                });
+                promise = None;
+                continue;
             }
+            if !bindings.borrow().is_pending()
+                && let Some(settled) = result.take()
+            {
+                let rejection = rejections
+                    .borrow()
+                    .pending
+                    .first()
+                    .map(|(_, value)| value.clone());
+                if rejections.borrow().exceeded {
+                    return Err(FeedbackError::Javascript {
+                        message: "unhandled rejection limit exceeded".into(),
+                        truncated: false,
+                    });
+                }
+                if settled.is_ok()
+                    && let Some(rejection) = rejection
+                {
+                    result = Some(match rejection.restore(&context) {
+                        Ok(value) => Err(Bindings::thrown(bindings, &context, &format, value)),
+                        Err(error) => Err(Bindings::error(bindings, &context, &format, error)),
+                    });
+                    continue;
+                }
+                return match bindings.borrow_mut().failure.take() {
+                    Some(error) => Err(error),
+                    None => settled,
+                };
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     })
 }
