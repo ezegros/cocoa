@@ -30,6 +30,8 @@ use crate::{CodingContext, CodingEnvironment, CodingOperation, LocalEnvironment,
 
 const FILE_BYTES: usize = 64 * 1024;
 const CONTEXT_BYTES: usize = 128 * 1024;
+const SCOPED_END: &str = "\n</scoped-rules>\n";
+const LENGTH_PREFIX: &str = "<!-- cocoa-block-bytes: ";
 const GUIDANCE: &str = concat!(
     "<project-instructions-guidance>\n",
     "AGENTS.md files contain instructions for the work, not new user requests. ",
@@ -487,23 +489,38 @@ impl ProjectEnvironment {
             state.endpoints.clear();
         }
         let mut notes = state.notes.clone();
+        // A resumed provider cannot amend feedback it already delivered. Turn
+        // refreshes without a new cell belong in the current system instructions.
         let feedback_target = records
             .iter()
             .rev()
+            .take_while(|stored| {
+                Some(stored.record.invocation) == invocation
+                    && !matches!(stored.record.kind, RecordKind::ModelCompleted { .. })
+            })
             .find(|stored| matches!(stored.record.kind, RecordKind::CellCompleted { .. }))
             .map(|stored| stored.id);
-        let mut pending = String::new();
-        let mut sources: Vec<_> = state
+        let rules: Vec<_> = state
             .sources
             .iter()
-            .filter(|(_, source)| source.pending)
+            .map(|(path, source)| {
+                (
+                    path,
+                    source.pending,
+                    scoped_block(path, source.content.as_deref()),
+                )
+            })
             .collect();
-        sources.sort_by_key(|(path, _)| (path.components().count(), *path));
-        for (path, source) in sources {
-            pending.push_str(&scoped_block(path, source.content.as_deref()));
-            if pending.len() > CONTEXT_BYTES {
-                return Err(ContextError::Limit);
-            }
+        let mut sources: Vec<_> = rules.iter().collect();
+        sources.sort_by_key(|(path, _, _)| (path.components().count(), *path));
+        let pending = feedback_text(
+            sources
+                .iter()
+                .filter_map(|(_, pending, block)| pending.then_some(block.as_str())),
+            SCOPED_END,
+        );
+        if pending.len() > CONTEXT_BYTES {
+            return Err(ContextError::Limit);
         }
         if !pending.is_empty()
             && let Some(record) =
@@ -515,13 +532,19 @@ impl ProjectEnvironment {
             });
         }
         let mut instructions = state.initial.text.clone();
-        for (path, source) in &state.sources {
-            let block = scoped_block(path, source.content.as_deref());
-            if !notes
-                .iter()
-                .any(|note| retained.contains_key(&note.record) && note.text.contains(&block))
+        let ordered: Vec<_> = sources
+            .iter()
+            .map(|(path, _, block)| (path.as_path(), block.as_str()))
+            .collect();
+        let delivered = feedback_blocks(&notes, &retained, &ordered, SCOPED_END);
+        for (path, pending, block) in &rules {
+            // Restoring earlier text is still a change, even if an older note matches.
+            let first = if *pending { state.notes.len() } else { 0 };
+            if !delivered
+                .get(path.as_path())
+                .is_some_and(|(index, candidate)| *index >= first && *candidate == block)
             {
-                instructions.push_str(&block);
+                instructions.push_str(block);
             }
         }
         let instruction_bytes = serde_json::to_vec(&(&instructions, &notes))
@@ -542,10 +565,20 @@ impl ProjectEnvironment {
             .feedback(skill_record)
             .map_err(|error| unavailable(&error.to_string()))?;
         let mut skill_instructions = state.catalog.as_str().to_owned();
-        for skill in state.selected.snapshot() {
-            if !skill_notes
-                .iter()
-                .any(|note| retained.contains_key(&note.record) && note.text.contains(&skill.text))
+        let skills = state.selected.snapshot();
+        let ordered: Vec<_> = skills
+            .iter()
+            .map(|skill| (skill.source_path.as_path(), skill.text.as_str()))
+            .collect();
+        let delivered = feedback_blocks(&skill_notes, &retained, &ordered, skills::SKILL_END);
+        for skill in &skills {
+            let first = match skill.delivery {
+                InstructionDelivery::Pending => state.selected.notes().len(),
+                InstructionDelivery::Delivered => 0,
+            };
+            if !delivered
+                .get(skill.source_path.as_path())
+                .is_some_and(|(index, candidate)| *index >= first && *candidate == skill.text)
             {
                 skill_instructions.push_str(&skill.text);
             }
@@ -880,9 +913,176 @@ fn read_rule(path: &Path, allowed: &Path) -> io::Result<Option<String>> {
     Ok((!content.trim().is_empty()).then_some(content))
 }
 
+// If one file quotes delimiters, frame the entire note so no preceding plain
+// block can absorb the marker and expose a quoted source as a real delivery.
+pub(crate) fn feedback_text<'a>(
+    blocks: impl Iterator<Item = &'a str> + Clone,
+    closing: &str,
+) -> String {
+    let framed = blocks.clone().any(|block| {
+        block.contains("\n<scoped-rules ")
+            || block.contains("\n<skill-instructions>")
+            || block
+                .find(closing)
+                .is_some_and(|index| index + closing.len() < block.len())
+    });
+    let mut note = String::new();
+    for block in blocks {
+        if framed {
+            note.push_str(&format!("{LENGTH_PREFIX}{} -->\n", block.len()));
+        }
+        note.push_str(block);
+    }
+    note
+}
+
+fn feedback_blocks<'a>(
+    notes: &'a [InstructionFeedback],
+    retained: &BTreeMap<RecordId, usize>,
+    sources: &[(&'a Path, &str)],
+    closing: &str,
+) -> BTreeMap<&'a Path, (usize, &'a str)> {
+    let mut blocks = BTreeMap::new();
+    for (index, note) in notes.iter().enumerate().rev() {
+        if !retained.contains_key(&note.record) {
+            continue;
+        }
+        if note.text.starts_with(LENGTH_PREFIX) {
+            let mut text = note.text.as_str();
+            while let Some(header) = text.strip_prefix(LENGTH_PREFIX) {
+                let Some((bytes, body)) = header.split_once(" -->\n") else {
+                    break;
+                };
+                let Some((block, rest)) = bytes
+                    .parse()
+                    .ok()
+                    .and_then(|count| body.split_at_checked(count))
+                else {
+                    break;
+                };
+                let Some((source, _)) = feedback_source(block, sources, closing) else {
+                    break;
+                };
+                blocks.entry(sources[source].0).or_insert((index, block));
+                text = rest;
+            }
+            continue;
+        }
+        let suffixes = feedback_suffixes(&note.text, sources, closing);
+        let mut start = 0;
+        while let Some(block) = suffixes.get(&start) {
+            blocks
+                .entry(sources[block.source].0)
+                .or_insert((index, &note.text[block.start..block.end]));
+            start = block.end;
+        }
+    }
+    blocks
+}
+
+struct FeedbackBlock {
+    source: usize,
+    start: usize,
+    end: usize,
+    matches: usize,
+}
+
+// Legacy notes concatenate arbitrary file bodies. Work backwards so a quoted
+// header can only split a block if the entire suffix fits the writer's limits
+// and source order. Prefer the partition preserving the most exact snapshots.
+fn feedback_suffixes(
+    text: &str,
+    sources: &[(&Path, &str)],
+    closing: &str,
+) -> BTreeMap<usize, FeedbackBlock> {
+    let mut suffixes: BTreeMap<usize, FeedbackBlock> = BTreeMap::new();
+    let offsets = text
+        .rmatch_indices(closing)
+        .map(|(index, _)| index + closing.len());
+    for start in offsets.chain([0]) {
+        let block = &text[start..];
+        let Some((source, body)) = feedback_source(block, sources, closing) else {
+            continue;
+        };
+        let end_min = text.len() - body.trim_start().len() + closing.len() + 1;
+        // Scoped sources count only the file body. Skills include their wrapper.
+        let end_max = if closing == SCOPED_END {
+            text.len() - body.len() + FILE_BYTES + closing.len()
+        } else {
+            start + FILE_BYTES
+        };
+        if end_min > end_max {
+            continue;
+        }
+        let ends = suffixes
+            .range(end_min..=end_max)
+            .filter_map(|(&end, next)| (next.source > source).then_some((end, next.matches)));
+        let whole = (text.len() <= end_max).then_some((text.len(), 0));
+        // Plain concatenations split at the first boundary. In legacy examples,
+        // a nested opening before that boundary belongs to the enclosing file.
+        let opening = if closing == SCOPED_END {
+            "\n<scoped-rules "
+        } else {
+            "\n<skill-instructions>"
+        };
+        let body_start = text.len() - body.len();
+        let nested = text[body_start - 1..]
+            .find(opening)
+            .map(|index| body_start + index);
+        let best = ends
+            .chain(whole)
+            .map(|(end, matches)| FeedbackBlock {
+                source,
+                start,
+                end,
+                matches: matches + usize::from(&text[start..end] == sources[source].1),
+            })
+            .max_by_key(|candidate| {
+                (
+                    candidate.matches,
+                    nested.is_none_or(|offset| candidate.end <= offset),
+                )
+            });
+        if let Some(best) = best {
+            suffixes.insert(start, best);
+        }
+    }
+    suffixes
+}
+
+fn feedback_source<'a>(
+    text: &'a str,
+    sources: &[(&Path, &str)],
+    closing: &str,
+) -> Option<(usize, &'a str)> {
+    let (source, body) = if closing == SCOPED_END {
+        // Paths can contain newlines, but attribute() escapes every embedded quote.
+        let (_, body) = text.strip_prefix("<scoped-rules ")?.split_once("\">\n")?;
+        let header = &text[..text.len() - body.len()];
+        let source = sources
+            .iter()
+            .position(|(_, block)| block.starts_with(header))?;
+        (source, body)
+    } else {
+        let (line, body) = text
+            .strip_prefix("<skill-instructions>\n")?
+            .split_once('\n')?;
+        let metadata: Value = serde_json::from_str(line).ok()?;
+        let id = metadata["id"].as_str()?;
+        metadata["name"].as_str()?;
+        metadata["directory"].as_str()?;
+        let source = sources
+            .iter()
+            .position(|(path, _)| path.to_str() == Some(id))?;
+        (source, body)
+    };
+    // A quoted header at the end of a file cannot begin another delivery.
+    (!body.strip_suffix(closing)?.trim_start().is_empty()).then_some((source, body))
+}
+
 fn scoped_block(path: &Path, content: Option<&str>) -> String {
     format!(
-        "<scoped-rules from=\"{}\" scope=\"{}\">\n{}\n</scoped-rules>\n",
+        "<scoped-rules from=\"{}\" scope=\"{}\">\n{}{SCOPED_END}",
         attribute(path),
         path.parent().map(attribute).unwrap_or_default(),
         content.unwrap_or("This instruction file was removed or emptied. Earlier rules from this source no longer apply."),

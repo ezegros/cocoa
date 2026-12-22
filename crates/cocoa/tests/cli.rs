@@ -1202,6 +1202,89 @@ fn search_selection_and_credentials_apply_to_root_and_child_agents() -> Result<(
 }
 
 #[test]
+fn restored_rules_and_skills_override_newer_feedback_across_http_requests()
+-> Result<(), Box<dyn Error>> {
+    let home = tempfile::tempdir()?;
+    let rules = home.path().join("src/AGENTS.md");
+    let nested = home.path().join("src/nested/AGENTS.md");
+    let skill = home.path().join(".agents/skills/review/SKILL.md");
+    fs::create_dir_all(home.path().join("src/nested/deeper"))?;
+    fs::create_dir_all(skill.parent().ok_or("missing skill directory")?)?;
+    let write_sources = |version: &str| -> io::Result<()> {
+        fs::write(&rules, format!("{version} rule"))?;
+        fs::write(&nested, format!("{version} nested rule"))?;
+        fs::write(
+            &skill,
+            format!("---\nname: review\ndescription: Review source\n---\n{version} skill\n"),
+        )
+    };
+    write_sources("original")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let settings = configuration(&format!("http://{}/v1/responses", listener.local_addr()?));
+    write_configuration(home.path(), &settings)?;
+    let load = format!(
+        "await cocoa.load_skill({{id:{}}});",
+        serde_json::to_string(&fs::canonicalize(&skill)?)?
+    );
+    let mut session = Terminal::spawn(home.path(), &["Read the project"], 110, 30, None)?;
+    let (mut stream, _, _) = request(&listener)?;
+    respond(
+        &mut stream,
+        "text/event-stream",
+        &execution(
+            0,
+            &format!("{load} await cocoa.read({{path:'src/nested/a'}});"),
+        ),
+    )?;
+    let (mut stream, first, _) = request(&listener)?;
+    assert!(first["input"].to_string().contains("original skill"));
+    assert!(first["input"].to_string().contains("original rule"));
+    assert!(first["input"].to_string().contains("original nested rule"));
+    write_sources("replacement")?;
+    respond(
+        &mut stream,
+        "text/event-stream",
+        &execution(
+            1,
+            &format!("{load} await cocoa.read({{path:'src/nested/deeper/b'}});"),
+        ),
+    )?;
+    let (mut stream, second, _) = request(&listener)?;
+    assert!(second["input"].to_string().contains("replacement skill"));
+    assert!(second["input"].to_string().contains("replacement rule"));
+    assert!(
+        second["input"]
+            .to_string()
+            .contains("replacement nested rule")
+    );
+    respond(
+        &mut stream,
+        "text/event-stream",
+        &completion("review complete"),
+    )?;
+    session.wait_text("review complete")?;
+    write_sources("original")?;
+    session.command("Continue")?;
+    for event in [
+        execution(2, "print(42);"),
+        completion("restoration complete"),
+    ] {
+        let (mut stream, body, _) = request(&listener)?;
+        let instructions = body["instructions"]
+            .as_str()
+            .ok_or("missing instructions")?;
+        assert!(instructions.contains("original skill"));
+        assert!(instructions.contains("original rule"));
+        assert!(instructions.contains("original nested rule"));
+        assert!(!instructions.contains("replacement skill"));
+        assert!(!instructions.contains("replacement rule"));
+        respond(&mut stream, "text/event-stream", &event)?;
+    }
+    finish_answer(&mut session, "restoration complete")?;
+    Ok(())
+}
+
+#[test]
 fn child_agents_load_skills_without_inheriting_parent_loaded_instructions()
 -> Result<(), Box<dyn Error>> {
     let home = tempfile::tempdir()?;

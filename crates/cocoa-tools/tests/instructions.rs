@@ -119,7 +119,10 @@ async fn scoped_reads_gate_writes_and_commands_until_feedback_delivery()
     let root = directory.path().join("repo");
     fs::create_dir_all(root.join("src/0deep"))?;
     fs::create_dir_all(root.join("commands"))?;
-    fs::write(root.join("src/AGENTS.md"), "BROAD SCOPE\n")?;
+    fs::write(
+        root.join("src/AGENTS.md"),
+        "BROAD SCOPE\nExample header:\n<scoped-rules from=\"example\">\n",
+    )?;
     fs::write(root.join("src/0deep/AGENTS.md"), "NARROW SCOPE\n")?;
     fs::write(root.join("commands/AGENTS.md"), "COMMAND SCOPE\n")?;
     let (environment, host) = project(&root, Some(directory.path())).await?;
@@ -217,6 +220,225 @@ async fn scoped_reads_gate_writes_and_commands_until_feedback_delivery()
         assemble(&environment, records).await?.feedback_notes.len(),
         1
     );
+    environment.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn quoting_a_scoped_header_does_not_charge_the_rules_twice() -> Result<(), Box<dyn Error>> {
+    for suffix in ["", "\nexample"] {
+        assert_quoted_scope(suffix).await?;
+    }
+    Ok(())
+}
+
+async fn assert_quoted_scope(suffix: &str) -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = fs::canonicalize(directory.path())?;
+    fs::create_dir(root.join("src"))?;
+    fs::create_dir(root.join("docs"))?;
+    let rules = root.join("src/AGENTS.md");
+    let unchanged = format!(
+        "</scoped-rules>\n<scoped-rules from=\"{}\" scope=\"{}\">\nexample\n</scoped-rules>\n\
+         <scoped-rules from=\"example\">inline</scoped-rules>\n\
+         <scoped-rules from=\"example\">\nfirst\n</scoped-rules>\n\
+         <scoped-rules from=\"example\">\nsecond\n</scoped-rules>\n{}\n\
+         </scoped-rules>\n<scoped-rules from=\"{}\" scope=\"{}\">{suffix}",
+        rules.display(),
+        root.join("src").display(),
+        "X".repeat(48 * 1024),
+        root.join("docs/AGENTS.md").display(),
+        root.join("docs").display()
+    );
+    fs::write(&rules, &unchanged)?;
+    let example = format!(
+        "Examples:\n<scoped-rules from=\"other\">\né\n</scoped-rules>\n\
+         <scoped-rules from=\"{}\" scope=\"{}\">\nexample\n</scoped-rules>\n{}",
+        rules.display(),
+        root.join("src").display(),
+        "Y".repeat(40 * 1024)
+    );
+    fs::write(root.join("docs/AGENTS.md"), &example)?;
+    let (environment, host) = project(&root, None).await?;
+    let mut records = vec![input(1)];
+    let initial = assemble(&environment, records.clone()).await?;
+    call(&host, "cocoa.read", json!({"path":"src/a"})).await?;
+    records.push(feedback(1));
+    let first = assemble(&environment, records.clone()).await?;
+    assert!(
+        first.feedback_notes[0]
+            .text
+            .contains(&"X".repeat(48 * 1024))
+    );
+    call(&host, "cocoa.read", json!({"path":"docs/b"})).await?;
+    records.push(feedback(1));
+    let second = assemble(&environment, records.clone()).await?;
+    assert_eq!(second.instructions, initial.instructions);
+    assert_eq!(second.feedback_notes.len(), 2);
+    assert_eq!(second.feedback_notes[0].text, first.feedback_notes[0].text);
+    assert!(second.feedback_notes[1].text.contains(&example));
+    let mut legacy = environment
+        .prepare(stored(records.clone())?, Vec::new(), 1024 * 1024)
+        .await?
+        .instruction_state
+        .ok_or("missing scoped state")?;
+    legacy.scoped_feedback[0].text = format!(
+        "<scoped-rules from=\"{}\" scope=\"{}\">\n{unchanged}\n</scoped-rules>\n",
+        rules.display(),
+        root.join("src").display()
+    );
+    legacy.scoped_feedback[1].text = format!(
+        "<scoped-rules from=\"{}\" scope=\"{}\">\n{example}\n</scoped-rules>\n",
+        root.join("docs/AGENTS.md").display(),
+        root.join("docs").display()
+    );
+    fs::write(root.join("docs/AGENTS.md"), "REVISED DOCS")?;
+    records.push(input(2));
+    let refreshed = assemble(&environment, records.clone()).await?;
+    assert!(refreshed.instructions.contains("REVISED DOCS"));
+    assert!(!refreshed.instructions.contains(&"X".repeat(48 * 1024)));
+    assert_eq!(
+        refreshed.feedback_notes[1].text,
+        second.feedback_notes[1].text
+    );
+    environment.close().await?;
+    let (restored, _) = project(&root, None).await?;
+    restored.restore(&legacy).await?;
+    for _ in 0..2 {
+        let context = assemble(&restored, records.clone()).await?;
+        assert_eq!(context.instructions, refreshed.instructions);
+        assert_eq!(
+            context.feedback_notes[1].text,
+            legacy.scoped_feedback[1].text
+        );
+    }
+    restored.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn quoted_tags_in_separate_legacy_rules_cannot_merge_oversized_bodies()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = fs::canonicalize(directory.path())?;
+    assert_adjacent_rules(
+        &root,
+        "<scoped-rules from=\"example\">",
+        "Example:\n</scoped-rules>",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_quoted_header_cannot_hide_the_real_following_rule() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = fs::canonicalize(directory.path())?;
+    let example = format!(
+        "Example:\n</scoped-rules>\n<scoped-rules from=\"{}\" scope=\"{}\">",
+        root.join("b/AGENTS.md").display(),
+        root.join("b").display()
+    );
+    assert_adjacent_rules(&root, &example, "").await
+}
+
+async fn assert_adjacent_rules(
+    root: &Path,
+    first: &str,
+    second: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (environment, host) = project(root, None).await?;
+    let mut records = vec![input(1)];
+    assemble(&environment, records.clone()).await?;
+    let mut note = String::new();
+    for (name, body) in [
+        ("a", format!("{first}\n{}", "A".repeat(40 * 1024))),
+        ("b", format!("{second}\n{}", "B".repeat(48 * 1024))),
+    ] {
+        let scope = root.join(name);
+        let path = scope.join("AGENTS.md");
+        fs::create_dir(&scope)?;
+        fs::write(&path, &body)?;
+        call(&host, "cocoa.read", json!({"path":format!("{name}/file")})).await?;
+        note.push_str(&format!(
+            "<scoped-rules from=\"{}\" scope=\"{}\">\n{body}\n</scoped-rules>\n",
+            path.display(),
+            scope.display()
+        ));
+    }
+    records.push(feedback(1));
+    let mut legacy = environment
+        .prepare(stored(records.clone())?, Vec::new(), 1024 * 1024)
+        .await?
+        .instruction_state
+        .ok_or("missing scoped state")?;
+    legacy.scoped_feedback[0].text = note.clone();
+    environment.restore(&legacy).await?;
+    fs::write(root.join("a/AGENTS.md"), "REVISED A")?;
+    records.push(input(2));
+    let context = assemble(&environment, records).await?;
+    assert_eq!(context.feedback_notes[0].text, note);
+    assert!(context.instructions.contains("REVISED A"));
+    assert!(!context.instructions.contains(&"B".repeat(48 * 1024)));
+    environment.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plain_rule_cannot_absorb_a_framed_rule_quoting_other_sources()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = fs::canonicalize(directory.path())?;
+    let (environment, host) = project(&root, None).await?;
+    let mut records = vec![input(1)];
+    let initial = assemble(&environment, records.clone()).await?;
+    for name in ["c", "d", "e"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("AGENTS.md"), name.repeat(4096))?;
+        call(&host, "cocoa.read", json!({"path":format!("{name}/file")})).await?;
+    }
+    records.push(feedback(1));
+    let first = assemble(&environment, records.clone()).await?;
+    let quoted = first.feedback_notes[0]
+        .text
+        .strip_suffix("\n</scoped-rules>\n")
+        .ok_or("missing closing tag")?;
+    let body = format!("{}\n</scoped-rules>\n{quoted}", "B".repeat(48 * 1024));
+    for (name, content) in [("a", "A"), ("b", body.as_str())] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("AGENTS.md"), content)?;
+        call(&host, "cocoa.read", json!({"path":format!("{name}/file")})).await?;
+    }
+    records.push(feedback(1));
+    let context = assemble(&environment, records).await?;
+    assert_eq!(context.instructions, initial.instructions);
+    assert!(context.feedback_notes[1].text.contains(&body));
+    environment.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_feedback_keeps_multiline_source_paths_intact() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = fs::canonicalize(directory.path())?;
+    let (environment, host) = project(&root, None).await?;
+    let mut records = vec![input(1)];
+    let initial = assemble(&environment, records.clone()).await?;
+    for (name, body) in [
+        ("a", "A".repeat(40 * 1024)),
+        ("b\nc", "B".repeat(48 * 1024)),
+    ] {
+        let scope = root.join(name);
+        fs::create_dir(&scope)?;
+        fs::write(scope.join("AGENTS.md"), body)?;
+        call(&host, "cocoa.read", json!({"path":format!("{name}/file")})).await?;
+    }
+    records.push(feedback(1));
+    let context = assemble(&environment, records).await?;
+    assert_eq!(context.instructions, initial.instructions);
+    let note = &context.feedback_notes[0].text;
+    assert!(note.contains("b\nc/AGENTS.md"));
+    assert!(note.contains(&"A".repeat(40 * 1024)));
+    assert!(note.contains(&"B".repeat(48 * 1024)));
     environment.close().await?;
     Ok(())
 }
@@ -632,6 +854,72 @@ async fn skill_catalog_preserves_source_identity_and_refreshes_per_invocation()
     for (path, bytes) in unrelated_paths.iter().zip(unrelated_bytes) {
         assert_eq!(fs::read(path)?, bytes);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn quoting_a_skill_id_does_not_redeliver_the_skill() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let skills = fs::canonicalize(directory.path())?.join(".agents/skills");
+    let first = skills.join("first/SKILL.md");
+    let second = skills.join("second/SKILL.md");
+    let third = skills.join("third/SKILL.md");
+    write_skill(&first, "first", "First skill", "FIRST BODY")?;
+    let example = format!(
+        "Examples:\n<skill-instructions>\n{{\"id\":\"other\"}}\né\n</skill-instructions>\n\
+         <skill-instructions>\n{}\nexample\n</skill-instructions>\n",
+        json!({"id": first})
+    );
+    write_skill(&second, "second", "Second skill", &example)?;
+    write_skill(&third, "third", "Third skill", "THIRD BODY")?;
+    let (environment, host) = project(directory.path(), None).await?;
+    let mut records = vec![input(1)];
+    let initial = assemble(&environment, records.clone()).await?;
+    call(&host, "cocoa.load_skill", json!({"id": first})).await?;
+    records.push(feedback(1));
+    assemble(&environment, records.clone()).await?;
+    for id in [second, third] {
+        call(&host, "cocoa.load_skill", json!({"id": id})).await?;
+    }
+    records.push(feedback(1));
+    let context = assemble(&environment, records.clone()).await?;
+    assert_eq!(context.feedback_notes.len(), 2);
+    assert!(context.feedback_notes[0].text.contains("FIRST BODY"));
+    assert!(context.feedback_notes[1].text.contains(&example));
+    assert!(context.feedback_notes[1].text.contains("THIRD BODY"));
+    assert!(!context.instructions.contains("FIRST BODY"));
+    assert_eq!(context.instructions, initial.instructions);
+
+    // Older sessions concatenated the selected snapshots without length markers.
+    let mut legacy = environment
+        .prepare(stored(records.clone())?, Vec::new(), 1024 * 1024)
+        .await?
+        .instruction_state
+        .ok_or("missing skill state")?;
+    let original = format!(
+        "{}{}",
+        legacy.selected_skills[1].text, legacy.selected_skills[2].text
+    );
+    legacy.skill_feedback[1].text = original.clone();
+    environment.restore(&legacy).await?;
+    let restored = assemble(&environment, records.clone()).await?;
+    assert_eq!(restored.feedback_notes[1].text, original);
+    assert_eq!(restored.instructions, initial.instructions);
+    write_skill(
+        &skills.join("second/SKILL.md"),
+        "second",
+        "Second skill",
+        "REVISED SKILL",
+    )?;
+    records.push(input(2));
+    for _ in 0..2 {
+        let refreshed = assemble(&environment, records.clone()).await?;
+        assert!(refreshed.instructions.contains("REVISED SKILL"));
+        assert!(!refreshed.instructions.contains("FIRST BODY"));
+        assert!(!refreshed.instructions.contains("THIRD BODY"));
+        assert_eq!(refreshed.feedback_notes[1].text, original);
+    }
+    environment.close().await?;
     Ok(())
 }
 

@@ -14,6 +14,9 @@ use cocoa_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::instructions::feedback_text;
+
+pub(crate) const SKILL_END: &str = "\n</skill-instructions>\n";
 const FILE_BYTES: usize = 64 * 1024;
 const HEADER_BYTES: usize = 16 * 1024;
 const CATALOG_BYTES: usize = 16 * 1024;
@@ -168,7 +171,7 @@ impl Skill {
             ));
         }
         Ok(format!(
-            "<skill-instructions>\n{}\n{body}\n</skill-instructions>\n",
+            "<skill-instructions>\n{}\n{body}{SKILL_END}",
             encoded(
                 &serde_json::json!({"id":self.id,"name":metadata.name,"directory":self.directory})
             )?,
@@ -227,13 +230,15 @@ impl Selected {
         if self.entries.len() >= SKILLS && !self.entries.contains_key(&id) {
             return Err(invalid("Retained selected skills exceed 64 entries"));
         }
-        let mut pending = String::new();
-        for (previous_id, selection) in &self.entries {
-            if previous_id != &id && selection.pending {
-                pending.push_str(&selection.text);
-            }
-        }
-        pending.push_str(&text);
+        let pending = feedback_text(
+            self.entries
+                .iter()
+                .filter_map(|(previous_id, selection)| {
+                    (previous_id != &id && selection.pending).then_some(selection.text.as_str())
+                })
+                .chain([text.as_str()]),
+            SKILL_END,
+        );
         self.feedback_with(None, pending)?;
         self.entries.insert(
             id,
@@ -246,10 +251,12 @@ impl Selected {
     }
 
     pub fn feedback(&self, record: Option<RecordId>) -> io::Result<Vec<InstructionFeedback>> {
-        let mut pending = String::new();
-        for selection in self.entries.values().filter(|selection| selection.pending) {
-            pending.push_str(&selection.text);
-        }
+        let pending = feedback_text(
+            self.entries
+                .values()
+                .filter_map(|selection| selection.pending.then_some(selection.text.as_str())),
+            SKILL_END,
+        );
         self.feedback_with(record, pending)
     }
 
