@@ -1,6 +1,7 @@
 //! Persistent terminal agent with matching local CLI and slash commands.
 
 mod agent_factory;
+mod claude;
 mod clipboard;
 mod dialog;
 mod exec;
@@ -34,6 +35,14 @@ fn command() -> Result<ExitCode, CommandError> {
     }
     let mut resume = None;
     let menu = match arguments.command {
+        Some(config::Command::ClaudeMcp) => {
+            claude::serve().map_err(CommandError::Claude)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(config::Command::ClaudeDefer) => {
+            claude::defer().map_err(CommandError::Claude)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some(config::Command::Update(options)) => {
             let updater = cocoa::update::Updater::current()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -198,6 +207,8 @@ fn command() -> Result<ExitCode, CommandError> {
 
 #[derive(Debug, thiserror::Error)]
 enum CommandError {
+    #[error("Claude Code helper failed")]
+    Claude(#[source] std::io::Error),
     #[error("--worktree is supported only for fresh interactive sessions, without a subcommand")]
     WorktreeCommand,
     #[error("worktree creation interrupted; inspect Git worktrees before retrying")]

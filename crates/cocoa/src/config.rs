@@ -421,6 +421,12 @@ pub struct Arguments {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Advertise the deferred tool on an isolated Claude Code stdio pipe.
+    #[command(hide = true)]
+    ClaudeMcp,
+    /// Defer a Claude Code proposal to the engine.
+    #[command(hide = true)]
+    ClaudeDefer,
     /// Update Cocoa, check availability or pin an exact release.
     Update(crate::update::Arguments),
     /// Run one instruction without a terminal and print a JSON outcome.
