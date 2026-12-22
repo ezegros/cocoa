@@ -14,13 +14,15 @@ cocoa-core = { path = "../cocoa-core" }
 async-trait.workspace = true
 eventsource-stream.workspace = true
 futures-util = { workspace = true, features = ["std"] }
+getrandom.workspace = true
 httpdate.workspace = true
 reqwest = { workspace = true, features = ["rustls", "json", "stream", "http2"] }
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]

@@ -1,6 +1,9 @@
 //! Concrete model providers for the provider-neutral Cocoa engine.
 //!
-//! Profiles use stateless Responses, Chat Completions or native Anthropic Messages.
+//! The experimental [`ClaudeCode`] subprocess provider defers native tool calls
+//! to Cocoa. Its CLI sessions are separate from the HTTP profiles below.
+//!
+//! HTTP profiles use stateless Responses, Chat Completions or native Anthropic Messages.
 //! Local Ollama uses Chat Completions to preserve native length stops. Each protocol
 //! requires successful terminal events before executing tool calls; partial streams
 //! never execute. Reasoning is preserved in its provider-native form.
@@ -59,6 +62,7 @@
 
 mod anthropic;
 mod chat_completions;
+mod claude_code;
 pub mod openai;
 mod responses;
 mod tokens;
@@ -78,6 +82,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+pub use claude_code::{ClaudeCode, ClaudeCodeOptions};
 pub use transport::{ExecutionMode, ThinkingLevel};
 
 /// Incoming response-body budget, enforced before streaming JSON decoding.
@@ -674,11 +679,15 @@ pub(crate) fn instructions(
     request: &ModelRequest,
     execution: ExecutionMode,
 ) -> Result<String, ModelError> {
-    let mut instructions = if execution == ExecutionMode::Enabled {
-        execution_instructions(request)?
+    let instructions = if execution == ExecutionMode::Enabled {
+        execution_instructions(request, Submission::Exec)?
     } else {
         String::new()
     };
+    Ok(context_instructions(request, instructions))
+}
+
+fn context_instructions(request: &ModelRequest, mut instructions: String) -> String {
     if request.context.checkpoint.is_some() {
         if !instructions.is_empty() {
             instructions.push_str("\n\n");
@@ -723,7 +732,7 @@ pub(crate) fn instructions(
         }
         instructions.push_str(&request.context.instructions);
     }
-    Ok(instructions)
+    instructions
 }
 
 pub(crate) fn checkpoint_context(request: &ModelRequest) -> Result<Option<String>, ModelError> {
@@ -757,7 +766,16 @@ pub(crate) fn shared_context(
         .transpose()
 }
 
-fn execution_instructions(request: &ModelRequest) -> Result<String, ModelError> {
+#[derive(Clone, Copy)]
+enum Submission {
+    Exec,
+    Batch,
+}
+
+fn execution_instructions(
+    request: &ModelRequest,
+    submission: Submission,
+) -> Result<String, ModelError> {
     let catalog = &request.context.capabilities;
     let installed = |name: &str| catalog.iter().any(|method| method.name == name);
     let mut instructions = String::from(
@@ -782,10 +800,21 @@ fn execution_instructions(request: &ModelRequest) -> Result<String, ModelError> 
             "Example publication: await context.set('cache-review',{type:'observation',value:{path:'src/cache.rs',finding:'Eviction does not release the retained value'}});\nA sibling reads it with var finding = await context.get('cache-review');\n\n",
         ));
     }
-    instructions.push_str(concat!(
+    let (syntax, unit, counter, scope) = match submission {
+        Submission::Exec => ("exec({code})", "exec call", "exec", "exec"),
+        Submission::Batch => (
+            "one mcp__cocoa__propose({cells: [...]}) call per response, 1 to 32 ordered nonempty JavaScript strings",
+            "cell",
+            "cell",
+            "each cell",
+        ),
+    };
+    instructions.push_str(&format!(concat!(
         "JavaScript runtime\n",
-        "Submit plain JavaScript with exec({code}), real newlines and no extra escaping layer. No TypeScript, imports, require, Node APIs or timers are installed. Declare working bindings with var so later cells can reuse or redeclare them. Assigning undeclared names fails. Each agent's private context persists across cells and normal turns; let and const cannot be redeclared.\n",
-        "One exec call can compose related operations until a result needs model reasoning. Await host operations sequentially in bounded loops; no concurrent file calls. Combine a decided edit and its check in one cell rather than printing a mutation receipt in a separate round. Honor any user cell ceiling using the selected exec count in feedback, reserving room for verification and the final result.\n",
+        "Submit plain JavaScript with {}, real newlines and no extra escaping layer. No TypeScript, imports, require, Node APIs or timers are installed. Declare working bindings with var so later cells can reuse or redeclare them. Assigning undeclared names fails. Each agent's private context persists across cells and normal turns; let and const cannot be redeclared.\n",
+        "One {} can compose related operations until a result needs model reasoning. Await host operations sequentially in bounded loops; no concurrent file calls. Combine a decided edit and its check in one cell rather than printing a mutation receipt in a separate round. Honor any user cell ceiling using the selected {} count in feedback, reserving room for verification and the final result.\n",
+    ), syntax, unit, counter));
+    instructions.push_str(concat!(
         "Only print(value) returns normal feedback; the final expression is silent. Inspect 5..15 complete source lines with paths before deciding edits or making source claims. After truncated print feedback or output_limit, print less from retained values in a new cell instead of rereading or rerunning work.\n",
         "Print only finite JSON values, not undefined, functions, cycles or opaque handles. Pass objects directly, without JSON.stringify. Check result status before accessing variant-specific fields. Use template literals for multiline source and commands, escaping embedded backticks, literal ${ and backslashes once for JavaScript.\n",
         "Feedback status is completed, failed, interrupted or notstarted. Earlier assignments and effects survive recoverable errors; cells are not transactions. Caught host failures still produce failed feedback. Preserve error method, code, message, operation_effects and owner when present; operation_effects describes the failed operation, not the whole cell. Never automatically replay uncertain mutations. Only notstarted or 'Cell not executed: JavaScript parsing failed' establishes that the cell did not run. For other errors, inspect existing effects and continue from retained bindings.\n",
@@ -813,7 +842,7 @@ fn execution_instructions(request: &ModelRequest) -> Result<String, ModelError> 
         )
     };
     if catalog.iter().any(|method| direct(&method.name)) {
-        instructions.push_str("Use installed methods directly inside exec, following each documented JavaScript signature. All return promises. The catalog's JSON schemas describe host transport arguments; handle and context methods have the JavaScript signatures shown in their descriptions. Omit unused optional fields. Unknown fields, undefined and invalid nulls reject. No method-array overloads exist.\n\n");
+        instructions.push_str(&format!("Use installed methods directly inside {scope}, following each documented JavaScript signature. All return promises. The catalog's JSON schemas describe host transport arguments; handle and context methods have the JavaScript signatures shown in their descriptions. Omit unused optional fields. Unknown fields, undefined and invalid nulls reject. No method-array overloads exist.\n\n"));
     }
     if installed("cocoa.wait") {
         instructions.push_str("A wait timeout limits observation, not execution. For completion-dependent work, wait on the original handle until settled or a user limit prevents more waits. Pending or running is not success. Never restart work to retrieve its output.\n\n");
