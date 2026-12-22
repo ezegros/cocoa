@@ -889,6 +889,19 @@ fn execution_feedback(
     record: usize,
     outcome: &cocoa_core::execution::CellResponse,
 ) -> Result<String, ModelError> {
+    let mut output = cell_feedback(request, record, outcome)?;
+    let selected = selected_cells(request, record)?;
+    output.push_str(&format!(
+        "\nSelected exec calls for this input: {selected}."
+    ));
+    Ok(output)
+}
+
+fn cell_feedback(
+    request: &ModelRequest,
+    record: usize,
+    outcome: &cocoa_core::execution::CellResponse,
+) -> Result<String, ModelError> {
     let mut output = String::from_utf8(transport::encode(
         outcome,
         transport::REQUEST_BYTES,
@@ -916,6 +929,10 @@ fn execution_feedback(
             output.push_str(&note.text);
         }
     }
+    Ok(output)
+}
+
+fn selected_cells(request: &ModelRequest, record: usize) -> Result<usize, ModelError> {
     let completed = request
         .context
         .records
@@ -936,8 +953,5 @@ fn execution_feedback(
             _ => None,
         })
         .sum();
-    output.push_str(&format!(
-        "\nSelected exec calls for this input: {selected}."
-    ));
-    Ok(output)
+    Ok(selected)
 }
