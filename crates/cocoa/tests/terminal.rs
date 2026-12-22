@@ -692,6 +692,7 @@ fn resume_picker_scrolls_and_keeps_message_matches_visible() -> io::Result<()> {
     );
     capture_session_view(&mut picker, "session-picker-message-match")?;
     picker.key(b"\r")?;
+    picker.until(|terminal| !terminal.contains("Resume session"))?;
     picker.wait_text("Conversation 11")?;
     picker.wait_text("needle-11 at the end")?;
     assert!(!picker.contains("Resume session"));
