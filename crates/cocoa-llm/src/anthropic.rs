@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cocoa_core::{
     engine::ObservationSink,
-    model::{ModelAction, ModelError, ModelRequest, ModelResponse, ProviderData, Usage},
+    model::{ModelAction, ModelError, ModelRequest, ModelResponse, ProviderData, Usage, UserInput},
     store::RecordKind,
 };
 use eventsource_stream::Event;
@@ -62,16 +62,7 @@ pub(crate) fn body(
             RecordKind::InputAccepted { input } if pending.is_empty() => {
                 current_invocation = Some(record.invocation);
                 let mut content = Vec::with_capacity(input.images().len() + 1);
-                if !input.text().is_empty() {
-                    content.push(json!({"type":"text","text":input.text()}));
-                }
-                for image in input.images() {
-                    let data = image
-                        .data_url()
-                        .strip_prefix("data:image/png;base64,")
-                        .ok_or_else(|| protocol("unsupported image"))?;
-                    content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}));
-                }
+                append_input(&mut content, input)?;
                 messages.push(json!({"role":"user","content":content}));
             }
             RecordKind::ModelCompleted {
@@ -167,6 +158,22 @@ pub(crate) fn body(
         model_limits,
         thinking_level,
     )
+}
+
+pub(crate) fn append_input(content: &mut Vec<Value>, input: &UserInput) -> Result<(), ModelError> {
+    if !input.text().is_empty() {
+        content.push(json!({"type":"text","text":input.text()}));
+    }
+    for image in input.images() {
+        let data = image
+            .data_url()
+            .strip_prefix("data:image/png;base64,")
+            .ok_or_else(|| protocol("unsupported image"))?;
+        content.push(
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn encode_messages(
