@@ -1,20 +1,28 @@
 //! Native deferred batches through SQLite, QuickJS and a CLI subprocess.
+//! For the compatibility test set COCOA_TEST_CLAUDE to the Linux 2.1.351 binary and run
+//! `./scripts/test -p cocoa --test claude_code --run-ignored only`.
 
+#[path = "support/process.rs"]
+mod process;
 #[path = "support/runtime.rs"]
 mod runtime;
 
-use std::{error::Error, fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
+use std::{
+    error::Error, fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::Arc,
+    time::Duration,
+};
 
 use cocoa::persistence::{SessionDatabase, SqliteStore};
 use cocoa_core::{
     engine::{Engine, EngineAdapters, EngineSettings, RunError, RunOutput, RunRequest},
     execution::CellResponse,
-    model::{ModelAction, ModelError, UserInput},
+    model::{InputCacheUsage, ModelAction, ModelError, Usage, UserInput},
     store::{FailureCause, RecordKind, Store, StoreError, StoreLimits},
 };
 use cocoa_llm::{ClaudeCode, ClaudeCodeOptions};
 use cocoa_quickjs::QuickJsExecutor;
 use cocoa_tools::{CodingCapabilities, ProjectEnvironment};
+use process::CommandExt;
 use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tokio::{
@@ -23,6 +31,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
 
 const MODEL: &str = "claude-sonnet-4-6";
 const TOOL: &str = "mcp__cocoa__propose";
@@ -67,6 +79,44 @@ async fn a_call_id_cannot_be_reused_after_an_intervening_proposal() -> Result<()
     let reused = json!({"id":"toolu_first","name":TOOL,"input":{"cells":["print(3);"]}});
     scripted(home, &[Some(first), Some(second), Some(reused), None])?;
     assert_rejected_duplicate(home, 2).await
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_cannot_repeat_a_committed_tool_call() -> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let first = json!({"id":"toolu_repeat","name":TOOL,"input":{"cells":[CELL]}});
+    let server = installed_cli(home, &[Some(first.clone()), Some(first), None]).await?;
+    assert_rejected_duplicate(home, 1).await?;
+    let bodies = message_requests(&server).await?;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[1]["messages"][2]["content"][0]["tool_use_id"],
+        "toolu_repeat"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_cannot_merge_decisions_across_steering() -> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let first = json!({"id":"toolu_first","name":TOOL,"input":{"cells":[CELL]}});
+    let second = json!({"id":"toolu_second","name":TOOL,"input":{"cells":[CELL]}});
+    let server = installed_cli(home, &[Some(first)]).await?;
+    let mut repeated = events(1, Some(&second));
+    repeated[0]["message"]["id"] = json!("msg_0");
+    mount_message(&server, &repeated).await;
+    mount_message(&server, &events(2, None)).await;
+    assert_rejected_duplicate(home, 1).await?;
+    let bodies = message_requests(&server).await?;
+    assert_eq!(bodies.len(), 2);
+    let content = &bodies[1]["messages"][2]["content"];
+    assert_eq!(content[0]["tool_use_id"], "toolu_first");
+    assert_eq!(content[1]["text"], STEERING);
+    Ok(())
 }
 
 async fn assert_rejected_duplicate(home: &Path, accepted: usize) -> Result<(), Box<dyn Error>> {
@@ -544,6 +594,307 @@ async fn partial_frame_bytes_extend_the_stall_window_but_silence_does_not()
     ));
     engine.shutdown().await?;
     environment.close().await?;
+    Ok(())
+}
+
+async fn mount_message(server: &MockServer, events: &[Value]) {
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+}
+
+async fn installed_cli(
+    home: &Path,
+    replies: &[Option<Value>],
+) -> Result<MockServer, Box<dyn Error>> {
+    let binary = fs::canonicalize(std::env::var("COCOA_TEST_CLAUDE")?)?;
+    let version = Command::new(&binary)
+        .env_clear()
+        .env("HOME", home)
+        .current_dir(home)
+        .arg("--version")
+        .output_bounded()?;
+    assert!(version.status.success());
+    assert_eq!(
+        std::str::from_utf8(&version.stdout)?
+            .split_whitespace()
+            .next(),
+        Some("2.1.351")
+    );
+    std::os::unix::fs::symlink(binary, home.join("installed"))?;
+    let server = MockServer::start().await;
+    for (index, proposal) in replies.iter().enumerate() {
+        mount_message(&server, &events(index, proposal.as_ref())).await;
+    }
+    launcher(
+        home,
+        &format!(
+            "export ANTHROPIC_API_KEY=fixture-only ANTHROPIC_BASE_URL={}\nexec ./installed \"$@\"",
+            server.uri()
+        ),
+    )?;
+    Ok(server)
+}
+
+async fn message_requests(server: &MockServer) -> Result<Vec<Value>, Box<dyn Error>> {
+    let requests = server.received_requests().await.ok_or("missing requests")?;
+    Ok(requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/messages")
+        .map(wiremock::Request::body_json::<Value>)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_counts_only_reported_native_usage() -> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let server = installed_cli(home, &[]).await?;
+    let Fixture {
+        mut engine,
+        environment,
+        ..
+    } = fixture(home, runtime::limits()).await?;
+    let cases = [
+        (None, None),
+        (Some(json!({"input_tokens":24,"output_tokens":1})), None),
+        (
+            Some(json!({"input_tokens":24,"output_tokens":1})),
+            Some(json!({"output_tokens":19})),
+        ),
+        (
+            Some(json!({"input_tokens":8,"output_tokens":1,"cache_read_input_tokens":0})),
+            Some(json!({"input_tokens":30,"output_tokens":7})),
+        ),
+        (
+            Some(json!({"input_tokens":20,"output_tokens":1,"cache_creation_input_tokens":4})),
+            Some(json!({"cache_creation_input_tokens":10,"output_tokens":9})),
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (index, (start, end)) in cases.into_iter().enumerate() {
+        let mut reply = events(index, None);
+        for (kind, usage) in [("message_start", start), ("message_delta", end)] {
+            let event = reply
+                .iter_mut()
+                .find(|event| event["type"] == kind)
+                .ok_or("missing event")?;
+            let target = if kind == "message_start" {
+                &mut event["message"]
+            } else {
+                event
+            };
+            let fields = target.as_object_mut().ok_or("missing fields")?;
+            fields.remove("usage");
+            if let Some(usage) = usage {
+                fields.insert("usage".into(), usage);
+            }
+        }
+        mount_message(&server, &reply).await;
+        let output = engine
+            .run(
+                RunRequest {
+                    input: format!("Question {index}").into(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(output.answer, ANSWER);
+        observed.push(output.usage);
+    }
+    engine.shutdown().await?;
+    environment.close().await?;
+    assert_eq!(
+        observed,
+        [
+            None,
+            None,
+            Some(Usage {
+                input_tokens: 24,
+                output_tokens: 19,
+                input_cache: None
+            }),
+            Some(Usage {
+                input_tokens: 30,
+                output_tokens: 7,
+                input_cache: Some(InputCacheUsage {
+                    read_tokens: Some(0),
+                    write_tokens: None
+                })
+            }),
+            Some(Usage {
+                input_tokens: 30,
+                output_tokens: 9,
+                input_cache: Some(InputCacheUsage {
+                    read_tokens: None,
+                    write_tokens: Some(10)
+                })
+            }),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_delivers_the_deferred_result_to_messages() -> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let server = installed_cli(home, &[]).await?;
+    let mut proposal = events(0, Some(&call()));
+    let end = proposal.len() - 2;
+    proposal.splice(end..end, [
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"Checking the difference."}}),
+        json!({"type":"content_block_stop","index":3}),
+    ]);
+    mount_message(&server, &proposal).await;
+    mount_message(&server, &events(1, None)).await;
+    round_trip(home, "Start", image_steering()?).await?;
+    let bodies = message_requests(&server).await?;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0]["tools"].as_array().ok_or("missing tools")?.len(),
+        1
+    );
+    assert_eq!(bodies[0]["tools"][0]["name"], TOOL);
+    for body in &bodies {
+        assert_batch_instructions(&body["system"].to_string());
+    }
+    let messages = bodies[1]["messages"].as_array().ok_or("missing history")?;
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1]["role"], "assistant");
+    let blocks = messages[1]["content"]
+        .as_array()
+        .ok_or("missing proposal")?;
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[0]["signature"], "fixture-signature");
+    assert_eq!(blocks[1]["type"], "redacted_thinking");
+    assert_eq!(blocks[1]["data"], "fixture-redacted");
+    // The pinned CLI moves trailing text before the tool on replay.
+    assert_eq!(blocks[2]["text"], "Checking the difference.");
+    assert_eq!(blocks[3]["type"], "tool_use");
+    assert_eq!(blocks[3]["name"], TOOL);
+    assert_eq!(blocks[3]["id"], "toolu_batch");
+    assert_eq!(blocks[3]["input"], call()["input"]);
+    assert_eq!(messages[2]["role"], "user");
+    assert_feedback(&messages[2]["content"])?;
+    let trace = fs::read_to_string(home.join("mcp.log"))?;
+    assert!(trace.contains("tools/list"));
+    assert!(!trace.contains("tools/call"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_sends_slash_input_and_steering_as_text() -> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let server = installed_cli(home, &[Some(call()), None]).await?;
+    let input = "/help explain this command";
+    round_trip(home, input, "/help".into()).await?;
+    let bodies = message_requests(&server).await?;
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        let initial = body["messages"][0]["content"]
+            .as_array()
+            .ok_or("missing input")?;
+        assert_eq!(initial.last().ok_or("empty input")?["text"], input);
+    }
+    let content = &bodies[1]["messages"][2]["content"];
+    assert_eq!(content.as_array().ok_or("missing feedback")?.len(), 2);
+    assert_eq!(content[0]["type"], "tool_result");
+    assert_eq!(content[0]["tool_use_id"], "toolu_batch");
+    assert_eq!(content[1]["text"], "/help");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_refreshes_scoped_rules_and_selected_skills_across_forks()
+-> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let workspace = home.join("project");
+    let skill = workspace.join(".agents/skills/review/SKILL.md");
+    let code = format!(
+        "await cocoa.load_skill({{id:{}}}); await cocoa.read({{path:'src/a'}});",
+        serde_json::to_string(&skill)?
+    );
+    let proposal = json!({"id":"toolu_discover","name":TOOL,"input":{"cells":[code]}});
+    let server = installed_cli(home, &[Some(proposal), None, None]).await?;
+    let Fixture {
+        mut engine,
+        environment,
+        ..
+    } = fixture(home, runtime::limits()).await?;
+    fs::create_dir_all(workspace.join("src"))?;
+    fs::create_dir_all(skill.parent().ok_or("missing skill directory")?)?;
+    for (input, version) in [("Discover", "original"), ("Continue", "updated")] {
+        fs::write(
+            workspace.join("src/AGENTS.md"),
+            format!("{version} scoped rule"),
+        )?;
+        fs::write(
+            &skill,
+            format!("---\nname: review\ndescription: Review source\n---\n{version} skill body\n"),
+        )?;
+        let result = engine
+            .run(
+                RunRequest {
+                    input: input.into(),
+                },
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(result.answer, ANSWER);
+    }
+    engine.shutdown().await?;
+    environment.close().await?;
+    let bodies = message_requests(&server).await?;
+    assert_eq!(bodies.len(), 3);
+    let feedback = &bodies[1]["messages"][2]["content"][0];
+    assert_eq!(feedback["type"], "tool_result");
+    assert_eq!(feedback["tool_use_id"], "toolu_discover");
+    let refreshed = bodies[2]["system"].to_string();
+    for source in ["scoped rule", "skill body"] {
+        let original = format!("original {source}");
+        assert!(!bodies[0].to_string().contains(&original));
+        assert!(
+            feedback["content"]
+                .as_str()
+                .ok_or("missing feedback")?
+                .contains(&original)
+        );
+        assert!(!refreshed.contains(&original));
+        assert!(
+            refreshed.contains(&format!("updated {source}")),
+            "missing refreshed {source}"
+        );
+    }
+    let history = bodies[2]["messages"]
+        .as_array()
+        .ok_or("missing fork history")?;
+    assert_eq!(history.len(), 5);
+    // Claude Code moves its cache marker to the latest input on each request.
+    for field in ["type", "tool_use_id", "content", "is_error"] {
+        assert_eq!(history[2]["content"][0][field], feedback[field]);
+    }
+    assert_eq!(history[4]["content"][0]["text"], "Continue");
     Ok(())
 }
 
