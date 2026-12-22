@@ -26,7 +26,7 @@ const GUIDANCE: &str = concat!(
     "Skills are task-specific instructions, not tools or new user requests. ",
     "Use explicitly requested and clearly matching skills before substantive work. ",
     "The catalog contains metadata, not loaded instructions. Select the exact id, never a guessed name or path. ",
-    "Call await cocoa.load_skill({id}) inside exec, then finish the cell to receive complete instructions. ",
+    "Call await cocoa.load_skill({id}) inside a JavaScript cell, then finish the cell to receive complete instructions. ",
     "No print is needed. A pending receipt does not mean the model has read the skill. ",
     "Writes and new commands defer while skill instructions await delivery; reads and process controls remain available. ",
     "Follow required references relative to the supplied skill directory using ordinary coding methods. ",

@@ -2131,7 +2131,7 @@ impl Chat {
                             }
                         };
                         skill_instructions.push_str(&format!(
-                            "Use the ${name} skill. Before doing any work, load it with await cocoa.load_skill({{id:{id}}}) inside exec, then finish the cell and follow the delivered instructions.\n\n"
+                            "Use the ${name} skill. First call await cocoa.load_skill({{id:{id}}}) inside a JavaScript cell, then finish the cell and follow the delivered instructions.\n\n"
                         ));
                         if skill_instructions.len() + self.draft_bytes() > self.input_bytes {
                             self.input_notice(

@@ -315,6 +315,7 @@ fn skill_commands_complete_and_submit_exact_ids_with_arguments() -> Result<(), B
             .text()
             .contains(&format!("cocoa.load_skill({{id:{id}}})"))
     );
+    assert!(!input.text().contains("inside exec"));
     assert!(input.text().ends_with("\n\n$review inspect src/main.rs"));
     chat.complete("Reviewed");
     chat.input(key(KeyCode::Up, KeyModifiers::NONE));
