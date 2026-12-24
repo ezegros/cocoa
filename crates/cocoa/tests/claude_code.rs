@@ -157,6 +157,81 @@ async fn retry_resubmits_feedback_without_executing_the_continuation() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn failed_input_uuid_cannot_confirm_a_retry_proposal() -> Result<(), Box<dyn Error>> {
+    use RequestOutcome::{Completed, Protocol};
+
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let proposal = json!({"id":"toolu_new","name":TOOL,"input":{"cells":[CELL]}});
+    scripted(home, &[Some(call()), None, Some(proposal)])?;
+    fs::write(home.join("reply-1"), interrupted_frames())?;
+    fs::write(home.join("parent-2"), scripted_session(0))?;
+    write_receipt(home, 2, &call())?;
+    let Fixture {
+        mut engine,
+        environment,
+        store,
+        session,
+    } = fixture(home, runtime::limits()).await?;
+    let (recovery, mut failures) = tokio::sync::mpsc::channel::<ProviderFailure>(1);
+    let decisions = async {
+        let failure = failures.recv().await.ok_or("missing interruption")?;
+        assert!(matches!(failure.error, ModelError::Protocol { .. }));
+        let before = store.load().await?.records;
+        let parent = assert_batch(home, &before, "Start", &image_steering()?)?;
+        let frames = user_frames(home)?;
+        assert_eq!(frames.len(), 2);
+        assert_feedback(&frames[1]["message"]["content"])?;
+        let stale = frames[1]["uuid"]
+            .as_str()
+            .ok_or("missing failed input UUID")?;
+        let path = home.join("reply-2");
+        let reply = fs::read_to_string(&path)?;
+        fs::write(path, reply.replace("INPUT_UUID", stale))?;
+        failure.retry.send(()).map_err(|()| "retry sender closed")?;
+
+        let failure = failures.recv().await.ok_or("accepted stale confirmation")?;
+        assert!(
+            matches!(&failure.error, ModelError::Protocol { message } if message == "unconfirmed Claude Code generation"),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(store.load().await?.records, before);
+        assert_eq!(fs::read(home.join("project/effects"))?, b"xx");
+        assert_eq!(
+            fs::read_to_string(home.join("launches"))?,
+            format!("fresh\n{parent}\n{parent}\n")
+        );
+        let frames = user_frames(home)?;
+        assert_eq!(frames.len(), 3);
+        assert_ne!(frames[2]["uuid"], stale);
+        assert_attempts(&session, &[Completed, Protocol, Protocol]).await?;
+        drop(failure.retry);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let result = timeout(Duration::from_secs(20), async {
+        tokio::try_join!(
+            run_steered(
+                &mut engine,
+                home,
+                "Start",
+                image_steering()?,
+                Some(&recovery)
+            ),
+            decisions
+        )
+    })
+    .await;
+    engine.shutdown().await?;
+    environment.close().await?;
+    assert!(matches!(
+        result??.0,
+        Err(RunError::Model(ModelError::Cancelled))
+    ));
+    Ok(())
+}
+
 async fn retry_interrupted(
     home: &Path,
     interrupted: Option<&MockServer>,
