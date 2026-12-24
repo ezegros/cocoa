@@ -232,6 +232,96 @@ async fn failed_input_uuid_cannot_confirm_a_retry_proposal() -> Result<(), Box<d
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires the pinned Claude Code binary; uses a loopback Messages fixture"]
+async fn installed_cli_retries_native_feedback_from_the_committed_parent()
+-> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    // Private HTTP retries belong to their CLI launch and cannot consume the next launch's reply.
+    let _initial = installed_cli(home, &[Some(call())]).await?;
+    let interrupted = MockServer::start().await;
+    let retry = MockServer::start().await;
+    fs::write(home.join("endpoint-2"), interrupted.uri())?;
+    fs::write(home.join("endpoint-3"), retry.uri())?;
+    mount_message(&interrupted, &interrupted_events()).await;
+    let mut suffix = events(0, None);
+    suffix[0]["message"]["id"] = json!("msg_suffix");
+    for event in &mut suffix {
+        if event["delta"]["type"] == "text_delta" {
+            event["delta"]["text"] = json!("untrusted suffix");
+        }
+    }
+    mount_message(&interrupted, &suffix).await;
+    mount_message(&retry, &events(2, None)).await;
+
+    let handle = retry_interrupted(home, Some(&interrupted)).await?;
+    let failed_fork = receipt_session(home, 2)?;
+    let retry_fork = receipt_session(home, 3)?;
+    assert_ne!(failed_fork, retry_fork);
+    assert_eq!(handle["session_id"], retry_fork);
+    assert_eq!(handle["message_id"], "msg_2");
+    assert_eq!(
+        delivery_history(&interrupted).await?,
+        delivery_history(&retry).await?
+    );
+    let trace = fs::read_to_string(home.join("mcp.log"))?;
+    assert!(trace.contains("tools/list"));
+    assert!(!trace.contains("tools/call"));
+    Ok(())
+}
+
+fn receipt_session(home: &Path, launch: usize) -> Result<String, Box<dyn Error>> {
+    let output = fs::read_to_string(home.join(format!("output-{launch}")))?;
+    for line in output.lines() {
+        let frame: Value = serde_json::from_str(line)?;
+        if frame["type"] == "result" {
+            assert_eq!(frame["stop_reason"], "tool_deferred");
+            assert_eq!(frame["deferred_tool_use"], call());
+            return Ok(frame["session_id"]
+                .as_str()
+                .ok_or("missing fork ID")?
+                .into());
+        }
+    }
+    Err("missing deferred receipt".into())
+}
+
+async fn delivery_history(server: &MockServer) -> Result<Value, Box<dyn Error>> {
+    let mut requests = message_requests(server).await?;
+    let body = requests.first_mut().ok_or("missing feedback request")?;
+    assert_clean(&body.to_string());
+    let messages = body["messages"].as_array_mut().ok_or("missing history")?;
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["role"], "user");
+    let input = messages[0]["content"].as_array().ok_or("missing input")?;
+    assert_eq!(input.last().ok_or("empty input")?["text"], "Start");
+    assert_eq!(messages[1]["role"], "assistant");
+    let proposal = messages[1]["content"]
+        .as_array()
+        .ok_or("missing proposal")?;
+    assert_eq!(proposal.len(), 3);
+    assert_eq!(proposal[0]["type"], "thinking");
+    assert_eq!(proposal[1]["type"], "redacted_thinking");
+    assert_eq!(proposal[2]["type"], "tool_use");
+    assert_eq!(proposal[2]["id"], "toolu_batch");
+    assert_eq!(proposal[2]["name"], TOOL);
+    assert_eq!(proposal[2]["input"], call()["input"]);
+    assert_eq!(messages[2]["role"], "user");
+    let feedback = &mut messages[2]["content"];
+    assert_feedback(feedback)?;
+    if let Some(annotation) = feedback.get_mut(3) {
+        let path = annotation["text"]
+            .as_str()
+            .and_then(|text| text.strip_prefix("[Image: source: "))
+            .and_then(|text| text.strip_suffix(']'))
+            .ok_or("unexpected image annotation")?;
+        assert!(Path::new(path).is_absolute() && path.ends_with(".png"));
+        annotation["text"] = json!("[Image: source: <path>]");
+    }
+    Ok(body["messages"].take())
+}
+
 async fn retry_interrupted(
     home: &Path,
     interrupted: Option<&MockServer>,
@@ -1002,7 +1092,7 @@ async fn installed_cli(
         home,
         &format!(
             "export ANTHROPIC_API_KEY=fixture-only ANTHROPIC_BASE_URL={}\nexec ./installed \"$@\"",
-            server.uri()
+            format_args!("${{endpoint:-{}}}", server.uri())
         ),
     )?;
     Ok(server)
@@ -1445,6 +1535,11 @@ fi"#;
         r#"parent=fresh
 if [[ " $* " =~ ' --resume '([^[:space:]]+)' --fork-session ' ]]; then parent=${{BASH_REMATCH[1]}}; fi
 printf '%s\n' "$parent" >> launches
+launch=$(wc -l < launches)
+if [[ -f endpoint-$launch ]]; then
+    endpoint=$(<"endpoint-$launch")
+    exec > >(tee "output-$launch")
+fi
 if [[ $* == *'mcp__cocoa__propose({{cells'* ]]; then touch instructions-in-argv; fi
 if [[ -f gate ]]; then
     port=$(<gate)
