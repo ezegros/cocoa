@@ -127,6 +127,120 @@ async fn interrupted_feedback_fails_before_eof_without_recovery() -> Result<(), 
     Ok(())
 }
 
+#[tokio::test]
+async fn retry_resubmits_feedback_without_executing_the_continuation() -> Result<(), Box<dyn Error>>
+{
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    let continuation = json!({"id":"toolu_continuation","name":TOOL,"input":{"cells":[
+        "await cocoa.wait(await cocoa.run({command:'printf y >> effects'}));"
+    ]}});
+    scripted(home, &[Some(call()), Some(continuation), None])?;
+    let path = home.join("reply-1");
+    let reply = fs::read_to_string(&path)?;
+    let (_, suffix) = reply.split_once('\n').ok_or("missing generation")?;
+    fs::write(path, interrupted_frames() + suffix)?;
+    // Both attempts fork the original proposal, even though the failed fork emits another call.
+    fs::write(home.join("parent-2"), scripted_session(0))?;
+    write_receipt(home, 2, &call())?;
+
+    let handle = retry_interrupted(home, None).await?;
+    assert_eq!(handle["session_id"], scripted_session(2));
+    assert_eq!(handle["message_id"], "msg_2");
+    assert!(handle["call"].is_null());
+    let frames = user_frames(home)?;
+    assert_eq!(frames.len(), 3);
+    assert_ne!(frames[1]["uuid"], frames[2]["uuid"]);
+    assert_ne!(frames[0]["uuid"], frames[2]["uuid"]);
+    assert_eq!(frames[1]["message"], frames[2]["message"]);
+    assert_clean(&frames[2].to_string());
+    Ok(())
+}
+
+async fn retry_interrupted(
+    home: &Path,
+    interrupted: Option<&MockServer>,
+) -> Result<Value, Box<dyn Error>> {
+    use RequestOutcome::{Completed, Protocol};
+
+    let mut limits = runtime::limits();
+    if interrupted.is_none() {
+        limits.stall_timeout = Duration::from_secs(2);
+    }
+    let Fixture {
+        mut engine,
+        environment,
+        store,
+        session,
+    } = fixture(home, limits).await?;
+    let (recovery, mut failures) = tokio::sync::mpsc::channel::<ProviderFailure>(1);
+    let result = timeout(Duration::from_secs(40), async {
+        let run = run_steered(&mut engine, home, "Start", image_steering()?, Some(&recovery));
+        tokio::pin!(run);
+        let failure = tokio::select! {
+            failure = failures.recv() => failure.ok_or("missing failure")?,
+            result = &mut run => return Err(format!("finished before Retry: {result:?}").into()),
+        };
+        assert!(matches!(failure.error, ModelError::Protocol { .. }), "{:?}", failure.error);
+        let before = store.load().await?.records;
+        let parent = assert_batch(home, &before, "Start", &image_steering()?)?;
+        assert_attempts(&session, &[Completed, Protocol]).await?;
+        if let Some(server) = interrupted {
+            assert!(!message_requests(server).await?.is_empty());
+        } else {
+            let frames = user_frames(home)?;
+            assert_eq!(frames.len(), 2);
+            assert_feedback(&frames[1]["message"]["content"])?;
+            // Keep polling the invocation beyond its stall deadline without authorizing a retry.
+            if let Ok(early) = timeout(limits.stall_timeout + Duration::from_millis(100), &mut run).await {
+                return Err(format!("finished while waiting for Retry: {early:?}").into());
+            }
+        }
+        assert_attempts(&session, &[Completed, Protocol]).await?;
+        assert_eq!(fs::read_to_string(home.join("launches"))?.lines().count(), 2);
+        failure.retry.send(()).map_err(|()| "retry sender closed")?;
+        let output = tokio::select! {
+            result = &mut run => result??,
+            failure = failures.recv() => return Err(format!("second failure: {:?}", failure.map(|failure| failure.error)).into()),
+        };
+        assert_eq!(output.answer, ANSWER);
+        assert_eq!(output.accounting.requests_started, 3);
+        assert_attempts(&session, &[Completed, Protocol, Completed]).await?;
+        assert_eq!(fs::read_to_string(home.join("launches"))?, format!("fresh\n{parent}\n{parent}\n"));
+        let records = store.load().await?.records;
+        let [prefix @ .., decision, end] = records.as_slice() else {
+            return Err("incomplete retry journal".into());
+        };
+        assert_eq!(prefix, before);
+        assert!(records.iter().all(|stored| stored.record.invocation == output.invocation));
+        assert_clean(&serde_json::to_string(&records)?);
+        let RecordKind::ModelCompleted { response, .. } = &decision.record.kind else {
+            return Err("missing retry decision".into());
+        };
+        assert!(matches!(&response.action, ModelAction::Final { answer } if answer == ANSWER));
+        assert_eq!(end.record.kind, RecordKind::InvocationFinished { outcome: InvocationOutcome::Completed });
+        assert_eq!(fs::read(home.join("project/effects"))?, b"xx");
+        let handle = &response.continuation.as_ref().ok_or("missing retry handle")?.data;
+        assert_ne!(handle["session_id"], parent);
+        Ok::<_, Box<dyn Error>>(handle.clone())
+    }).await;
+    engine.shutdown().await?;
+    environment.close().await?;
+    result?
+}
+
+fn assert_clean(text: &str) {
+    for marker in [
+        PARTIAL,
+        "Resume directly",
+        "toolu_continuation",
+        "msg_partial",
+        "untrusted suffix",
+    ] {
+        assert!(!text.contains(marker), "leaked failed attempt: {marker}");
+    }
+}
+
 async fn assert_attempts(
     session: &SessionAttachment,
     expected: &[RequestOutcome],
@@ -1313,6 +1427,7 @@ fn scripted(home: &Path, replies: &[Option<Value>]) -> std::io::Result<()> {
         r#"index=$(wc -l < frames)
 if (( index > 0 )); then
     expected=$(printf 'ff3170ea-e396-4299-9d58-%012d' "$((index-1))")
+    if [[ -f parent-$index ]]; then expected=$(<"parent-$index"); fi
     [[ $parent == "$expected" ]]
 fi
 while (( $# )); do
