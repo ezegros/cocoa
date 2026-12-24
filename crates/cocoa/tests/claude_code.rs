@@ -12,12 +12,17 @@ use std::{
     time::Duration,
 };
 
-use cocoa::persistence::{SessionDatabase, SqliteStore};
+use cocoa::persistence::{SessionAttachment, SessionDatabase, SqliteStore};
 use cocoa_core::{
-    engine::{Engine, EngineAdapters, EngineSettings, RunError, RunOutput, RunRequest},
+    accounting::RequestOutcome,
+    engine::{
+        Engine, EngineAdapters, EngineSettings, ProviderFailure, RunError, RunOutput, RunRequest,
+    },
     execution::CellResponse,
     model::{InputCacheUsage, ModelAction, ModelError, Usage, UserInput},
-    store::{FailureCause, RecordKind, Store, StoreError, StoreLimits},
+    store::{
+        FailureCause, InvocationOutcome, RecordKind, Store, StoreError, StoreLimits, StoredRecord,
+    },
 };
 use cocoa_llm::{ClaudeCode, ClaudeCodeOptions};
 use cocoa_quickjs::QuickJsExecutor;
@@ -42,6 +47,7 @@ const CELL: &str = "var count = (typeof count === 'undefined' ? 0 : count) + 1; 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAH0lEQVR4nGOYsOA/VRDDqEGjBg28QQDmOen9H5urPgAAAABJRU5ErkJggg==";
 const STEERING: &str = "Only report the difference.";
 const ANSWER: &str = "The difference is one.";
+const PARTIAL: &str = "interrupted-answer-817";
 
 #[tokio::test]
 async fn deferred_batch_preserves_native_results_and_steering() -> Result<(), Box<dyn Error>> {
@@ -50,10 +56,7 @@ async fn deferred_batch_preserves_native_results_and_steering() -> Result<(), Bo
     scripted(home, &[Some(call()), None])?;
     round_trip(home, "Start", image_steering()?).await?;
     assert_batch_instructions(&fs::read_to_string(home.join("prompt-0"))?);
-    let frames = fs::read_to_string(home.join("frames"))?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let frames = user_frames(home)?;
     assert_eq!(frames.len(), 2);
     assert_ne!(frames[0]["uuid"], frames[1]["uuid"]);
     assert_eq!(
@@ -68,6 +71,167 @@ async fn deferred_batch_preserves_native_results_and_steering() -> Result<(), Bo
         3
     );
     assert_feedback(&frames[1]["message"]["content"])
+}
+
+#[tokio::test]
+async fn interrupted_feedback_fails_before_eof_without_recovery() -> Result<(), Box<dyn Error>> {
+    let directory = runtime::private_directory()?;
+    let home = directory.path();
+    scripted(home, &[Some(call()), None])?;
+    let gate = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    fs::write(home.join("stream-1"), gate.local_addr()?.port().to_string())?;
+    let Fixture {
+        mut engine,
+        environment,
+        store,
+        session,
+    } = fixture(home, runtime::limits()).await?;
+    let interrupt = async {
+        let (mut stream, _) = timeout(Duration::from_secs(10), gate.accept()).await??;
+        let frames = user_frames(home)?;
+        assert_eq!(frames.len(), 2);
+        assert_feedback(&frames[1]["message"]["content"])?;
+        let reply = interrupted_frames();
+        stream.write_all(reply.as_bytes()).await?;
+        Ok::<_, Box<dyn Error>>(stream)
+    };
+    let (result, stream) = timeout(Duration::from_secs(12), async {
+        tokio::try_join!(
+            run_steered(&mut engine, home, "Start", image_steering()?, None),
+            interrupt
+        )
+    })
+    .await??;
+    drop(stream);
+    engine.shutdown().await?;
+    environment.close().await?;
+    assert!(
+        matches!(result, Err(RunError::Model(ModelError::Protocol { .. }))),
+        "{result:?}"
+    );
+    let records = store.load().await?.records;
+    let (last, batch) = records.split_last().ok_or("missing failure")?;
+    assert!(matches!(
+        last.record.kind,
+        RecordKind::InvocationFinished {
+            outcome: InvocationOutcome::Failed { .. }
+        }
+    ));
+    assert_eq!(last.record.invocation, batch[0].record.invocation);
+    assert_batch(home, batch, "Start", &image_steering()?)?;
+    assert_attempts(
+        &session,
+        &[RequestOutcome::Completed, RequestOutcome::Protocol],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn assert_attempts(
+    session: &SessionAttachment,
+    expected: &[RequestOutcome],
+) -> Result<(), Box<dyn Error>> {
+    let ledger = session.usage_ledger().await?;
+    assert_eq!(ledger.requests.len(), expected.len());
+    for (request, outcome) in ledger.requests.iter().zip(expected) {
+        assert_eq!(request.update.outcome, Some(*outcome));
+    }
+    Ok(())
+}
+
+fn interrupted_events() -> Vec<Value> {
+    vec![
+        json!({"type":"message_start","message":{"type":"message","id":"msg_partial","role":"assistant","model":MODEL,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":PARTIAL}}),
+        json!({"type":"content_block_stop","index":0}),
+    ]
+}
+
+fn interrupted_frames() -> String {
+    let session = scripted_session(1);
+    let init =
+        json!({"type":"system","subtype":"init","session_id":session,"model":MODEL,"tools":[TOOL]});
+    let mut reply = format!("{init}\n");
+    let mut events = interrupted_events();
+    // Claude Code emits a stop without a terminal delta when the Messages stream ends here.
+    events.push(json!({"type":"message_stop"}));
+    for event in events {
+        let frame = json!({"type":"stream_event","session_id":session,"event":event});
+        reply.push_str(&format!("{frame}\n"));
+    }
+    reply
+}
+
+fn user_frames(home: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
+    Ok(fs::read_to_string(home.join("frames"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
+fn assert_batch<'a>(
+    home: &Path,
+    records: &'a [StoredRecord],
+    input: &str,
+    steering: &UserInput,
+) -> Result<&'a str, Box<dyn Error>> {
+    let turns: Vec<_> = records
+        .iter()
+        .filter(|stored| {
+            !matches!(
+                stored.record.kind,
+                RecordKind::OperationStarted { .. } | RecordKind::OperationFinished { .. }
+            )
+        })
+        .collect();
+    let [first, proposal, start0, end0, start1, end1, follow_up] = turns.as_slice() else {
+        return Err("expected one proposal, two cells and steering".into());
+    };
+    assert!(
+        records
+            .iter()
+            .all(|stored| stored.record.invocation == first.record.invocation)
+    );
+    assert_eq!(
+        first.record.kind,
+        RecordKind::InputAccepted {
+            input: input.into()
+        }
+    );
+    let RecordKind::ModelCompleted { response, .. } = &proposal.record.kind else {
+        return Err("missing committed proposal".into());
+    };
+    assert!(
+        matches!(&response.action, ModelAction::Execute { cells } if cells.len() == 2 && cells.iter().all(|cell| cell.code == CELL))
+    );
+    for (start, end, cell, printed) in [(start0, end0, 0, 1), (start1, end1, 1, 2)] {
+        let model = proposal.id;
+        assert_eq!(start.record.kind, RecordKind::CellStarted { model, cell });
+        assert_eq!(
+            end.record.kind,
+            RecordKind::CellCompleted {
+                model,
+                cell,
+                code: CELL.into(),
+                outcome: CellResponse::Completed {
+                    printed: vec![json!(printed)]
+                },
+            }
+        );
+    }
+    assert!(
+        matches!(&follow_up.record.kind, RecordKind::InputAccepted { input } if input == steering)
+    );
+    assert_eq!(fs::read(home.join("project/effects"))?, b"xx");
+    let handle = &response.continuation.as_ref().ok_or("missing parent")?.data;
+    assert_eq!(handle["call"], "toolu_batch");
+    let parent = handle["session_id"].as_str().ok_or("missing session ID")?;
+    assert_eq!(
+        fs::read_to_string(home.join("launches"))?,
+        format!("fresh\n{parent}\n")
+    );
+    Ok(parent)
 }
 
 #[tokio::test]
@@ -124,8 +288,9 @@ async fn assert_rejected_duplicate(home: &Path, accepted: usize) -> Result<(), B
         mut engine,
         environment,
         store,
+        ..
     } = fixture(home, runtime::limits()).await?;
-    let result = run_steered(&mut engine, home, "Start", STEERING.into()).await?;
+    let result = run_steered(&mut engine, home, "Start", STEERING.into(), None).await?;
     engine.shutdown().await?;
     environment.close().await?;
     assert_eq!(
@@ -238,6 +403,7 @@ async fn assert_no_proposal(home: &Path) -> Result<(), Box<dyn Error>> {
         mut engine,
         environment,
         store,
+        ..
     } = fixture(home, runtime::limits()).await?;
     let result = engine
         .run(
@@ -276,6 +442,7 @@ async fn dependent_cells_commit_and_execute_in_proposal_order() -> Result<(), Bo
         mut engine,
         environment,
         store,
+        ..
     } = fixture(home, runtime::limits()).await?;
     let result = engine
         .run(
@@ -330,6 +497,7 @@ async fn rejected_proposal_commit_never_starts_a_cell() -> Result<(), Box<dyn Er
         mut engine,
         environment,
         store,
+        ..
     } = fixture(home, runtime::limits()).await?;
     let mut admin = SqliteConnection::connect_with(
         &SqliteConnectOptions::new().filename(home.join("session.sqlite3")),
@@ -390,6 +558,7 @@ async fn mismatched_receipts_receive_no_feedback() -> Result<(), Box<dyn Error>>
             mut engine,
             environment,
             store,
+            ..
         } = fixture(home, runtime::limits()).await?;
         let result = engine
             .run(
@@ -530,10 +699,12 @@ async fn partial_frame_bytes_extend_the_stall_window_but_silence_does_not()
     } = fixture(home, limits).await?;
     scripted(home, &[None, None])?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    fs::write(
-        home.join("stream"),
-        listener.local_addr()?.port().to_string(),
-    )?;
+    for index in 0..2 {
+        fs::write(
+            home.join(format!("stream-{index}")),
+            listener.local_addr()?.port().to_string(),
+        )?;
+    }
     let active = async {
         let (mut stream, _) = timeout(Duration::from_secs(3), listener.accept()).await??;
         let mut ticks = tokio::time::interval(Duration::from_millis(200));
@@ -902,6 +1073,7 @@ struct Fixture {
     engine: Engine,
     environment: Arc<ProjectEnvironment>,
     store: Arc<SqliteStore>,
+    session: SessionAttachment,
 }
 
 async fn fixture(
@@ -938,6 +1110,7 @@ async fn fixture(
         engine,
         environment,
         store,
+        session,
     })
 }
 
@@ -953,6 +1126,7 @@ async fn run_steered(
     home: &Path,
     input: &str,
     follow_up: UserInput,
+    recovery: Option<&tokio::sync::mpsc::Sender<ProviderFailure>>,
 ) -> Result<Result<RunOutput, RunError>, Box<dyn Error>> {
     let gate = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     fs::write(home.join("gate"), gate.local_addr()?.port().to_string())?;
@@ -963,16 +1137,25 @@ async fn run_steered(
         release.write_all(b"ready\n").await?;
         Ok::<_, Box<dyn Error>>(())
     };
-    let (output, steered) = tokio::join!(
-        engine.run_with_steering(
-            RunRequest {
-                input: input.into()
-            },
-            CancellationToken::new(),
-            &mut steering
-        ),
-        steer
-    );
+    let run = async {
+        let request = RunRequest {
+            input: input.into(),
+        };
+        let cancellation = CancellationToken::new();
+        match recovery {
+            Some(sender) => {
+                engine
+                    .run_with_recovery(request, cancellation, &mut steering, sender)
+                    .await
+            }
+            None => {
+                engine
+                    .run_with_steering(request, cancellation, &mut steering)
+                    .await
+            }
+        }
+    };
+    let (output, steered) = tokio::join!(run, steer);
     steered?;
     Ok(output)
 }
@@ -982,8 +1165,9 @@ async fn round_trip(home: &Path, input: &str, follow_up: UserInput) -> Result<()
         mut engine,
         environment,
         store,
+        ..
     } = fixture(home, runtime::limits()).await?;
-    let output = run_steered(&mut engine, home, input, follow_up).await?;
+    let output = run_steered(&mut engine, home, input, follow_up.clone(), None).await?;
     let shutdown = engine.shutdown().await;
     let close = environment.close().await;
     let output = output?;
@@ -1002,46 +1186,25 @@ async fn round_trip(home: &Path, input: &str, follow_up: UserInput) -> Result<()
         !home.join("instructions-in-argv").exists(),
         "system instructions appeared in the process list"
     );
-    assert_eq!(fs::read(home.join("project/effects"))?, b"xx");
     let snapshot = store.load().await?;
     let journal = serde_json::to_string(&snapshot.records)?;
     for private in ["fixture-thinking", "fixture-signature", "fixture-redacted"] {
         assert!(!journal.contains(private));
     }
-    let decisions: Vec<_> = snapshot
-        .records
-        .iter()
-        .filter_map(|stored| match &stored.record.kind {
-            RecordKind::ModelCompleted { response, .. } => Some((stored.id, &response.action)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(decisions.len(), 2);
+    let [batch @ .., decision, end] = snapshot.records.as_slice() else {
+        return Err("incomplete journal".into());
+    };
+    assert_batch(home, batch, input, &follow_up)?;
     assert!(
-        matches!(decisions[0].1, ModelAction::Execute{cells} if cells.len()==2 && cells.iter().all(|cell|cell.code==CELL))
+        matches!(&decision.record.kind, RecordKind::ModelCompleted { response, .. }
+        if matches!(&response.action, ModelAction::Final { answer } if answer == ANSWER))
     );
-    assert!(matches!(decisions[1].1, ModelAction::Final{answer} if answer==ANSWER));
-    let mut completed = 0;
-    for stored in &snapshot.records {
-        if let RecordKind::CellCompleted {
-            model,
-            cell,
-            outcome,
-            ..
-        } = &stored.record.kind
-        {
-            assert_eq!(*model, decisions[0].0);
-            assert_eq!(*cell, completed);
-            completed += 1;
-            assert_eq!(
-                *outcome,
-                CellResponse::Completed {
-                    printed: vec![json!(completed)]
-                }
-            );
+    assert_eq!(
+        end.record.kind,
+        RecordKind::InvocationFinished {
+            outcome: InvocationOutcome::Completed
         }
-    }
-    assert_eq!(completed, 2);
+    );
     Ok(())
 }
 
@@ -1055,7 +1218,7 @@ fn assert_batch_instructions(system: &str) {
 fn assert_feedback(content: &Value) -> Result<(), Box<dyn Error>> {
     let blocks = content.as_array().ok_or("missing blocks")?;
     // Claude Code can append a text annotation with its local image path.
-    assert!(blocks.len() >= 3);
+    assert!((3..=4).contains(&blocks.len()));
     assert!(blocks[3..].iter().all(|block| {
         block["type"] == "text"
             && block["text"]
@@ -1090,7 +1253,10 @@ else
     exec "$HOME/cocoa" "$@"
 fi"#;
     let cli = format!(
-        r#"if [[ $* == *'mcp__cocoa__propose({{cells'* ]]; then touch instructions-in-argv; fi
+        r#"parent=fresh
+if [[ " $* " =~ ' --resume '([^[:space:]]+)' --fork-session ' ]]; then parent=${{BASH_REMATCH[1]}}; fi
+printf '%s\n' "$parent" >> launches
+if [[ $* == *'mcp__cocoa__propose({{cells'* ]]; then touch instructions-in-argv; fi
 if [[ -f gate ]]; then
     port=$(<gate)
     rm gate
@@ -1113,11 +1279,7 @@ fn scripted(home: &Path, replies: &[Option<Value>]) -> std::io::Result<()> {
             .checked_sub(1)
             .and_then(|previous| replies.get(previous))
         {
-            let receipt = json!({"type":"result","session_id":session,"subtype":"success","is_error":false,"stop_reason":"tool_deferred","deferred_tool_use":previous,"usage":{"input_tokens":999,"output_tokens":888}});
-            fs::write(
-                home.join(format!("receipt-{index}")),
-                format!("{receipt}\n"),
-            )?;
+            write_receipt(home, index, previous)?;
         }
         let mut frames = vec![
             json!({"type":"system","subtype":"init","session_id":session,"model":MODEL,"tools":[TOOL]}),
@@ -1150,8 +1312,8 @@ fn scripted(home: &Path, replies: &[Option<Value>]) -> std::io::Result<()> {
         home,
         r#"index=$(wc -l < frames)
 if (( index > 0 )); then
-    parent=$(printf 'ff3170ea-e396-4299-9d58-%012d' "$((index-1))")
-    [[ " $* " == *" --resume $parent --fork-session "* ]]
+    expected=$(printf 'ff3170ea-e396-4299-9d58-%012d' "$((index-1))")
+    [[ $parent == "$expected" ]]
 fi
 while (( $# )); do
     if [[ $1 == --system-prompt-file ]]; then cp "$2" "prompt-$index"; break; fi
@@ -1173,11 +1335,19 @@ IFS= read -r frame
 printf '%s\n' "$frame" >> frames
 uuid=$(printf '%s\n' "$frame" | sed -n 's/.*"uuid":"\([a-f0-9-]*\)".*/\1/p')
 [[ ${#uuid} == 36 ]]
-if [[ -f stream ]]; then
-    port=$(<stream)
-    while IFS= read -r -N 1 -t 5 byte; do printf '%s' "$byte"; done < "/dev/tcp/127.0.0.1/$port"
+if [[ -f stream-$index ]]; then
+    port=$(<"stream-$index")
+    while IFS= read -r -N 1 -t 15 byte; do printf '%s' "$byte"; done < "/dev/tcp/127.0.0.1/$port"
 fi
 sed "s/INPUT_UUID/$uuid/g" "reply-$index""#,
+    )
+}
+
+fn write_receipt(home: &Path, index: usize, previous: &Value) -> std::io::Result<()> {
+    let receipt = json!({"type":"result","session_id":scripted_session(index),"subtype":"success","is_error":false,"stop_reason":"tool_deferred","deferred_tool_use":previous,"usage":{"input_tokens":999,"output_tokens":888}});
+    fs::write(
+        home.join(format!("receipt-{index}")),
+        format!("{receipt}\n"),
     )
 }
 
